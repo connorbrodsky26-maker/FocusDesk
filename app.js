@@ -634,17 +634,19 @@ function formatScheduledEventLabel(dueIso, now = new Date()) {
 
 function normalizeTask(row) {
   const rawType = String(row.item_type || "").toLowerCase();
+  const rawCourse = String(row.course || "Personal");
   let itemType = "task";
   if (rawType === "test") {
     itemType = "test";
   } else if (rawType === "event") {
     itemType = "event";
   } else if (Boolean(row.is_fixed_time)) {
-    itemType = "event";
+    // Preserve academic Tests even if Supabase tasks.item_type column hasn't been added yet
+    itemType = rawCourse.toLowerCase() === "personal" ? "event" : "test";
   }
 
   const isFixedTime = itemType === "test" || itemType === "event" || Boolean(row.is_fixed_time);
-  const course = itemType === "event" ? "Personal" : (row.course || "Personal");
+  const course = itemType === "event" ? "Personal" : rawCourse;
 
   return {
     id: row.id,
@@ -2583,174 +2585,56 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       };
 
       // -----------------------------------------------------------------------
-      // Step 2C — TIER 2: Required Early-Start Spillback (Lookahead up to 14 days)
-      // Eliminates false future overloads using comfortable capacity ONLY (never invades sleep!)
+      // Step 2C — AUTO PULL-FORWARD: Fill available daytime & evening slots on day d
+      // with upcoming assignments due on future days (ordered by due soonest), strictly
+      // inside preferredStudyEndMin (NEVER invading sleep!).
+      // Smart ENGR 131 rule: keep ENGR 131 tasks for upcoming ENGR 131 class windows if
+      // future in-class windows before the task's due date already cover remaining ENGR 131 work.
       // -----------------------------------------------------------------------
       if (sleepStatus === "optimal" && offset < 30) {
-        const maxLookahead = Math.min(30, offset + 14);
-        let earlyStartDeficitMinutes = 0;
-        let criticalHorizonKey = dayDrafts[maxLookahead].dateKey;
-
-        for (let f = offset + 1; f <= maxLookahead; f++) {
-          const fKey = dayDrafts[f].dateKey;
-          let futureNonEngrWork = 0;
-          let futureEngrWork = 0;
-          for (const item of taskPool) {
-            if (item.remaining <= 0) continue;
-            if (item.dueKey > dateKey && item.dueKey <= fKey) {
-              if (item.isEngr) futureEngrWork += item.remaining;
-              else futureNonEngrWork += item.remaining;
-            }
-          }
-
-          let futureGeneralCap = 0;
-          let futureEngrCap = 0;
-          for (let k = offset + 1; k <= f; k++) {
-            futureGeneralCap += dayDrafts[k].comfortGeneralCapMin;
-            futureEngrCap += dayDrafts[k].engrInClassCapMin;
-          }
-
-          const engrSpillToGeneral = Math.max(0, futureEngrWork - futureEngrCap);
-          const totalGeneralDemand = futureNonEngrWork + engrSpillToGeneral;
-          const deficit = Math.max(0, totalGeneralDemand - futureGeneralCap);
-          if (deficit > earlyStartDeficitMinutes) {
-            earlyStartDeficitMinutes = deficit;
-            criticalHorizonKey = fKey;
-          }
-        }
-
-        if (earlyStartDeficitMinutes > 0) {
-          // Prefer non-ENGR tasks if future ENGR 131 class windows cover ENGR tasks; always order by due soonest
-          const horizonOffset = offsetByDateKey.get(criticalHorizonKey) ?? maxLookahead;
-          const { engrSpill } = getFutureEngrSurplusByHorizon(horizonOffset);
-
-          slotItemsIntoRange(
-            studyStartMin,
-            preferredStudyEndMin,
-            (item) => {
-              if (item.dueKey <= dateKey || item.dueKey > criticalHorizonKey) return false;
-              if (item.isEngr && engrSpill <= 0) return false;
-              return true;
-            },
-            {
-              maxTotalMinutes: earlyStartDeficitMinutes,
-              sortFn: (a, b) => {
-                if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
-                if (a.isEngr !== b.isEngr) return a.isEngr ? 1 : -1;
-                return a.queueIndex - b.queueIndex;
-              }
-            }
-          );
-        }
-
-        // Also check indivisible all_at_once tasks due within 14 days that won't fit any single gap on days (offset+1..due)
-        for (const item of taskPool) {
-          if (item.remaining <= 0 || !item.task.all_at_once || item.dueKey <= dateKey) continue;
+        const canSkipEngrBecauseClassCoversIt = (item) => {
+          if (!item.isEngr) return false;
           const dueOff = offsetByDateKey.get(item.dueKey);
-          if (dueOff === undefined || dueOff <= offset || dueOff > maxLookahead) continue;
-          let maxFutureGap = 0;
-          for (let k = offset + 1; k <= dueOff; k++) {
-            maxFutureGap = Math.max(maxFutureGap, dayDrafts[k].maxComfortGapMin);
+          if (dueOff === undefined || dueOff <= offset) return false;
+          const { engrSpill } = getFutureEngrSurplusByHorizon(dueOff);
+          return engrSpill <= 0;
+        };
+
+        // Pass A: Auto pull-forward all upcoming non-ENGR assignments (and ENGR overflow beyond class time)
+        slotItemsIntoRange(
+          studyStartMin,
+          preferredStudyEndMin,
+          (item) => {
+            if (item.dueKey <= dateKey) return false;
+            if (canSkipEngrBecauseClassCoversIt(item)) return false;
+            return true;
+          },
+          {
+            sortFn: (a, b) => {
+              if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
+              if (a.isEngr !== b.isEngr) return a.isEngr ? 1 : -1;
+              return a.queueIndex - b.queueIndex;
+            }
           }
-          if (item.remaining > maxFutureGap) {
-            slotItemsIntoRange(
-              studyStartMin,
-              preferredStudyEndMin,
-              (cand) => cand.task.id === item.task.id,
-              { maxTotalMinutes: item.remaining }
-            );
-          }
-        }
+        );
       }
 
       // -----------------------------------------------------------------------
-      // Step 2D — TIER 3: Calm Even Weekly Pacing (Spread work due in 1..5 days)
-      // Strictly inside preferredStudyEndMin — never invades sleep, leaves evening open once paced!
-      // -----------------------------------------------------------------------
-      if (sleepStatus === "optimal" && offset < 30) {
-        const maxPaceHorizon = Math.min(30, offset + 5);
-        const paceCandidates = taskPool
-          .filter((item) => {
-            if (item.remaining <= 0 || item.dueKey <= dateKey) return false;
-            const dueOff = offsetByDateKey.get(item.dueKey);
-            return dueOff !== undefined && dueOff >= offset + 1 && dueOff <= maxPaceHorizon;
-          })
-          .sort((a, b) => {
-            if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
-            return a.queueIndex - b.queueIndex;
-          });
-
-        for (const item of paceCandidates) {
-          const dueOff = offsetByDateKey.get(item.dueKey);
-          const daysLeft = dueOff - offset; // 1..5
-
-          // Don't pull an ENGR 131 task into evening study if upcoming ENGR 131 class windows already cover it
-          if (item.isEngr) {
-            const { engrSpill } = getFutureEngrSurplusByHorizon(dueOff);
-            if (engrSpill <= 0) continue;
-          }
-
-          const alreadyPlaced = placedTodayByTask.get(item.task.id) || 0;
-
-          if (!item.task.all_at_once && item.task.duration_minutes >= 60) {
-            const rawShare = Math.ceil(item.remaining / (daysLeft + 1));
-            const pacedShare = Math.max(30, Math.ceil(rawShare / 15) * 15);
-            const targetToday = Math.min(item.remaining, Math.max(0, pacedShare - alreadyPlaced));
-            if (targetToday >= 20) {
-              slotItemsIntoRange(
-                studyStartMin,
-                preferredStudyEndMin,
-                (cand) => cand.task.id === item.task.id,
-                {
-                  maxTotalMinutes: targetToday,
-                  getTaskCap: () => targetToday
-                }
-              );
-            }
-          } else if (item.task.all_at_once && alreadyPlaced === 0) {
-            const dueDraft = dayDrafts[dueOff];
-            let dueDayTaskDemand = 0;
-            for (const tItem of taskPool) {
-              if (tItem.remaining > 0 && tItem.dueKey === item.dueKey) {
-                dueDayTaskDemand += tItem.remaining;
-              }
-            }
-            const dueDayIsHeavy =
-              dueDayTaskDemand > dueDraft.comfortGeneralCapMin * 0.65 ||
-              dueDraft.wakeInfo.dayClasses.length >= 3 ||
-              dueDraft.fixedLoadMin >= 300;
-            const todayIsLighter =
-              draft.fixedLoadMin < dueDraft.fixedLoadMin ||
-              draft.comfortGeneralCapMin > dueDraft.comfortGeneralCapMin;
-
-            if (dueDayIsHeavy && todayIsLighter) {
-              slotItemsIntoRange(
-                studyStartMin,
-                preferredStudyEndMin,
-                (cand) => cand.task.id === item.task.id,
-                { maxTotalMinutes: item.remaining }
-              );
-            }
-          }
-        }
-      }
-
-      // -----------------------------------------------------------------------
-      // Step 2E — Manual "Pull Forward More Tasks" Override (Today only)
+      // Step 2D — Manual "Pull Forward More Tasks" Override (Today only)
+      // Pulls even ENGR 131 tasks covered by future class windows if user wants to get ahead now
       // -----------------------------------------------------------------------
       if (offset === 0 && sleepStatus === "optimal" && state.pullForwardTomorrow) {
-        const nextUnscheduledKeys = taskPool
-          .filter((item) => item.remaining > 0 && item.dueKey > dateKey)
-          .map((item) => item.dueKey)
-          .sort();
-        const manualPullKey = nextUnscheduledKeys[0] || null;
-        if (manualPullKey) {
-          slotItemsIntoRange(
-            studyStartMin,
-            preferredStudyEndMin,
-            (item) => item.dueKey === manualPullKey
-          );
-        }
+        slotItemsIntoRange(
+          studyStartMin,
+          preferredStudyEndMin,
+          (item) => item.dueKey > dateKey,
+          {
+            sortFn: (a, b) => {
+              if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
+              return a.queueIndex - b.queueIndex;
+            }
+          }
+        );
       }
     }
 
