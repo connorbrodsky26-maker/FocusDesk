@@ -1313,22 +1313,55 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
   const nowExactMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
   const todayClasses = getActiveClassesForDate(now, pillars, getSettings());
 
-  // 1. Check if current wall-clock time is INSIDE an ENGR 131 class -> ENGR 131 classwork window!
-  for (const pillar of todayClasses) {
-    if (!isEngr131(pillar.name)) continue;
-    const startMin = parseHHMM(pillar.start_time);
-    const endMin = parseHHMM(pillar.end_time);
-    if (nowExactMin >= startMin && nowExactMin < endMin) {
-      const remainingClassMin = Math.max(1, Math.ceil(endMin - nowExactMin));
-      return {
-        isGap: true,
-        isInEngrClass: true,
-        availableMinutes: remainingClassMin,
-        pillar,
-        kind: "engr_class",
-        walkOutMin: endMin,
-        gapKey: `${todayKey}_engr_class_${pillar.id}_${pillar.start_time}`
-      };
+  // Collect today's active scheduled Tests / Exams and Personal Plans
+  const todayScheduled = [];
+  for (const task of tasks || []) {
+    if (task.status !== "active" || !isScheduledEventOrTest(task)) continue;
+    const dueDate = new Date(task.due_at);
+    if (Number.isNaN(dueDate.getTime()) || toLocalDateKey(dueDate) !== todayKey) continue;
+    const startMin = dueDate.getHours() * 60 + dueDate.getMinutes();
+    const dur = Math.max(5, Math.min(720, Math.round(task.duration_minutes || 60)));
+    todayScheduled.push({
+      task,
+      startMin,
+      endMin: startMin + dur,
+      dueDate,
+      isTest: isTestItem(task)
+    });
+  }
+
+  // Never trigger ENGR 131 in-class work mode while a Test / Exam or Personal Plan is currently underway
+  const activeFixedNow = todayScheduled.find(
+    (ev) => nowExactMin >= ev.startMin && nowExactMin < ev.endMin
+  );
+
+  // 1. Check if current wall-clock time is INSIDE an ENGR 131 class (and NOT inside a Test / Event)
+  if (!activeFixedNow) {
+    for (const pillar of todayClasses) {
+      if (!isEngr131(pillar.name)) continue;
+      const startMin = parseHHMM(pillar.start_time);
+      const endMin = parseHHMM(pillar.end_time);
+      if (nowExactMin >= startMin && nowExactMin < endMin) {
+        // If a Test / Event begins later inside this same class, stop work BEFORE it starts
+        let effectiveEnd = endMin;
+        for (const ev of todayScheduled) {
+          if (ev.startMin > nowExactMin && ev.startMin < effectiveEnd) {
+            effectiveEnd = ev.startMin;
+          }
+        }
+        const remainingClassMin = Math.floor(effectiveEnd - nowExactMin);
+        if (remainingClassMin >= 5) {
+          return {
+            isGap: true,
+            isInEngrClass: true,
+            availableMinutes: remainingClassMin,
+            pillar,
+            kind: "engr_class",
+            walkOutMin: effectiveEnd,
+            gapKey: `${todayKey}_engr_class_${pillar.id}_${pillar.start_time}`
+          };
+        }
+      }
     }
   }
 
@@ -1343,22 +1376,18 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
   }
 
   // Also include today's upcoming scheduled Tests / Exams and Personal Plans (10m transition buffer)
-  for (const task of tasks || []) {
-    if (task.status !== "active" || !isScheduledEventOrTest(task)) continue;
-    const dueDate = new Date(task.due_at);
-    if (Number.isNaN(dueDate.getTime()) || toLocalDateKey(dueDate) !== todayKey) continue;
-    const startMin = dueDate.getHours() * 60 + dueDate.getMinutes();
-    const walkOutMin = startMin - 10;
+  for (const ev of todayScheduled) {
+    const walkOutMin = ev.startMin - 10;
     if (nowExactMin < walkOutMin) {
       upcoming.push({
         pillar: {
-          id: task.id,
-          name: formatGapEventDisplayName(task),
-          start_time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`
+          id: ev.task.id,
+          name: formatGapEventDisplayName(ev.task),
+          start_time: `${pad2(ev.dueDate.getHours())}:${pad2(ev.dueDate.getMinutes())}`
         },
         walkOutMin,
-        startMin,
-        kind: isTestItem(task) ? "test" : "personal"
+        startMin: ev.startMin,
+        kind: ev.isTest ? "test" : "personal"
       });
     }
   }
@@ -2110,6 +2139,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     const dayFixedEvents = scheduledEventsAndTests
       .filter((t) => toLocalDateKey(new Date(t.due_at)) === dateKey)
       .sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+    const dayFixedEventIntervals = [];
 
     for (const planTask of dayFixedEvents) {
       const dueDate = new Date(planTask.due_at);
@@ -2158,9 +2188,30 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
         });
       }
 
+      dayFixedEventIntervals.push([startMin, endMin]);
       busyForFixed.push([startMin, endMin]);
       busyForStudy.push([startMin, endMin + 10]);
       fixedLoadMin += Math.max(0, endMin - startMin);
+    }
+
+    // Subtract any Tests / Exams & Personal Plans from ENGR 131 In-Class Work Windows so NO
+    // assignment can EVER be scheduled during a test — even if the test takes place during class!
+    if (engrClassWindows.length > 0 && dayFixedEventIntervals.length > 0) {
+      const trimmedEngrWindows = [];
+      for (const win of engrClassWindows) {
+        const freeSubWindows = computeFreeGapsInRange(win.start, win.end, dayFixedEventIntervals);
+        for (const [subStart, subEnd] of freeSubWindows) {
+          if (subEnd - subStart >= 10) {
+            trimmedEngrWindows.push({
+              ...win,
+              start: subStart,
+              end: subEnd
+            });
+          }
+        }
+      }
+      engrClassWindows.length = 0;
+      engrClassWindows.push(...trimmedEngrWindows);
     }
 
     // 3. Meals (2 or 3 meals intersected with live Purdue Dining hours, skipping per-day disabled meals)
@@ -2728,6 +2779,19 @@ function computeFreeMinutesBetween(startDate, endDate, pillars, course = "") {
         const busyEnd = taskIsEngr && isEngr131(p.name) ? pStart : pEnd;
         const bStart = Math.max(segStartMin, walkStart);
         const bEnd = Math.min(segEndMin, busyEnd);
+        if (bEnd > bStart) blocks.push([bStart, bEnd]);
+      }
+
+      // Always treat Tests / Exams and Personal Plans as busy (even when overlapping ENGR 131 class!)
+      const cursorKey = toLocalDateKey(cursorDay);
+      for (const ev of state.tasks || []) {
+        if (ev.status !== "active" || !isScheduledEventOrTest(ev)) continue;
+        const dt = new Date(ev.due_at);
+        if (Number.isNaN(dt.getTime()) || toLocalDateKey(dt) !== cursorKey) continue;
+        const evStart = dt.getHours() * 60 + dt.getMinutes();
+        const evEnd = evStart + Math.max(5, Math.min(720, Math.round(ev.duration_minutes || 60)));
+        const bStart = Math.max(segStartMin, evStart);
+        const bEnd = Math.min(segEndMin, evEnd);
         if (bEnd > bStart) blocks.push([bStart, bEnd]);
       }
 

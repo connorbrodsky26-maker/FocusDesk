@@ -1,9 +1,9 @@
-const CACHE_NAME = "focusdeck-shell-v17";
+const CACHE_NAME = "focusdeck-shell-v18";
 const APP_SHELL = [
   "./",
   "./index.html",
-  "./styles.css?v=15",
-  "./app.js?v=15",
+  "./styles.css?v=16",
+  "./app.js?v=16",
   "./manifest.json",
   "./icon.svg",
   "./icon-192.png",
