@@ -36,7 +36,7 @@
     })();
   </script>
 
-  <link rel="stylesheet" href="./styles.css?v=12" />
+  <link rel="stylesheet" href="./styles.css?v=13" />
 </head>
 <body>
   <!-- =======================================================================
@@ -109,7 +109,7 @@
 
       <div class="header-right">
         <button id="btn-all-tasks" type="button" class="header-pill-btn">
-          All Tasks (<span id="all-tasks-count">0</span>)
+          Today's Tasks (<span id="all-tasks-count">0</span>)
         </button>
         <button
           id="btn-settings"
@@ -151,6 +151,12 @@
             </svg>
           </button>
         </div>
+
+        <!-- Quiet Pull-Forward Pill (shown only when pulling tomorrow's tasks forward) -->
+        <button id="pull-forward-pill" type="button" class="pull-forward-pill" hidden>
+          <span>Pulling forward tomorrow</span>
+          <strong>Stop</strong>
+        </button>
 
         <!-- Dynamic Focus Card Container -->
         <div id="focus-card-slot" class="focus-card-slot"></div>
@@ -354,24 +360,31 @@
   </div>
 
   <!-- =======================================================================
-       4. ALL TASKS — SMOOTH HORIZONTAL PEEK CAROUSEL OVERLAY
+       4. TODAY'S TASKS / ALL UPCOMING — HORIZONTAL PEEK CAROUSEL OVERLAY
        ======================================================================= -->
-  <section id="carousel-view" class="overlay-view" aria-label="All Tasks" hidden>
-    <header class="overlay-header">
-      <div class="overlay-header-left">
-        <h2>All Tasks</h2>
-        <span id="carousel-counter" class="muted-counter">0 of 0</span>
+  <section id="carousel-view" class="overlay-view" aria-label="Today's Tasks" hidden>
+    <header class="overlay-header carousel-overlay-header">
+      <div class="overlay-header-top-row">
+        <div class="overlay-header-left">
+          <h2 id="carousel-title">Today's Tasks</h2>
+          <span id="carousel-counter" class="muted-counter">0 of 0</span>
+        </div>
+        <div class="overlay-header-right">
+          <button id="btn-carousel-add" type="button" class="header-pill-btn header-pill-accent">
+            + New
+          </button>
+          <button id="btn-carousel-close" type="button" class="icon-btn" aria-label="Close Tasks">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
       </div>
-      <div class="overlay-header-right">
-        <button id="btn-carousel-add" type="button" class="header-pill-btn header-pill-accent">
-          + New
-        </button>
-        <button id="btn-carousel-close" type="button" class="icon-btn" aria-label="Close All Tasks">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-            <line x1="18" y1="6" x2="6" y2="18"></line>
-            <line x1="6" y1="6" x2="18" y2="18"></line>
-          </svg>
-        </button>
+
+      <div id="carousel-scope-toggle" class="carousel-scope-seg" role="tablist" aria-label="Task list scope">
+        <button type="button" class="carousel-scope-btn is-active" data-carousel-scope="today" role="tab" aria-selected="true">Today</button>
+        <button type="button" class="carousel-scope-btn" data-carousel-scope="all" role="tab" aria-selected="false">All Upcoming</button>
       </div>
     </header>
 
@@ -752,8 +765,23 @@
       </header>
 
       <form id="task-form" class="modal-form" novalidate>
+        <!-- Top 2-Option Mode Toggle: Task vs. Event / Test -->
+        <div id="modal-mode-toggle" class="modal-mode-seg" role="tablist" aria-label="Item mode">
+          <button type="button" class="modal-mode-btn is-active" data-modal-mode="task" role="tab" aria-selected="true">Task</button>
+          <button type="button" class="modal-mode-btn" data-modal-mode="event" role="tab" aria-selected="false">Event / Test</button>
+        </div>
+
+        <!-- Event / Test Type Chooser (Test / Exam vs. Personal Plan) -->
+        <div id="event-type-group" class="field-group" hidden>
+          <label>Type</label>
+          <div class="event-type-pills" id="event-type-pills" role="group" aria-label="Select event type">
+            <button type="button" class="event-type-btn is-test is-active" data-event-kind="test">Test / Exam</button>
+            <button type="button" class="event-type-btn is-personal" data-event-kind="event">Personal Plan</button>
+          </div>
+        </div>
+
         <div class="field-group">
-          <label for="task-title-input">Task Title</label>
+          <label id="task-title-label" for="task-title-input">Task Title</label>
           <input
             id="task-title-input"
             type="text"
@@ -763,7 +791,7 @@
           />
         </div>
 
-        <div class="field-group">
+        <div id="task-course-group" class="field-group">
           <label>Course</label>
           <div class="pill-row" id="task-course-pills" role="group" aria-label="Select course">
             <button type="button" class="pill-choice" data-course="MA 26100">MA 26100</button>
@@ -775,32 +803,24 @@
         </div>
 
         <div class="field-group">
-          <label>Due Date</label>
-          <div class="pill-row" id="task-due-pills" role="group" aria-label="Select due date">
+          <label id="task-date-label">Due Date</label>
+          <div class="pill-row" id="task-due-pills" role="group" aria-label="Select date">
             <button type="button" class="pill-choice is-active" data-due-preset="today">Today</button>
             <button type="button" class="pill-choice" data-due-preset="tomorrow">Tomorrow</button>
             <button type="button" class="pill-choice" data-due-preset="pick">Pick Date</button>
           </div>
 
           <div id="task-date-picker-wrap" class="conditional-input" hidden>
-            <input id="task-date-input" type="date" aria-label="Pick due date" />
+            <input id="task-date-input" type="date" aria-label="Pick date" />
           </div>
 
-          <div id="task-fixed-plan-card" class="fixed-plan-card">
-            <label class="switch-label fixed-plan-switch" for="task-fixed-time-toggle">
-              <input id="task-fixed-time-toggle" type="checkbox" />
-              <span class="switch-track" aria-hidden="true"></span>
-              <span class="fixed-plan-copy">
-                <strong>Pin to a specific time (Fixed Plan)</strong>
-                <small>Locks this time on Day Plan &amp; Calendar so other tasks flow around it</small>
-              </span>
-            </label>
-            <div id="task-fixed-start-wrap" class="fixed-start-row" hidden>
-              <label for="task-fixed-start-time">Start Time</label>
-              <input id="task-fixed-start-time" type="time" value="14:00" class="compact-time-input" aria-label="Fixed plan start time" />
-            </div>
+          <!-- Required Start Time when in Event / Test mode -->
+          <div id="event-start-time-row" class="event-start-row" hidden>
+            <label for="event-start-time">Start Time</label>
+            <input id="event-start-time" type="time" value="14:00" class="compact-time-input" aria-label="Event start time" />
           </div>
 
+          <!-- Task-only optional Specific Due Time -->
           <div id="task-specific-time-row" class="inline-toggle-row">
             <label class="switch-label" for="task-specific-time-toggle">
               <input id="task-specific-time-toggle" type="checkbox" />
@@ -812,7 +832,7 @@
         </div>
 
         <div class="field-group">
-          <label>Time Estimate</label>
+          <label id="task-duration-label">Time Estimate</label>
           <div class="duration-controls">
             <div class="pill-row" id="task-duration-pills" role="group" aria-label="Select duration">
               <button type="button" class="pill-choice" data-duration="15">15m</button>
@@ -820,18 +840,33 @@
               <button type="button" class="pill-choice" data-duration="60">1h</button>
               <button type="button" class="pill-choice" data-duration="120">2h</button>
             </div>
-            <div class="custom-min-wrap">
-              <input
-                id="task-custom-duration"
-                type="number"
-                min="1"
-                max="720"
-                step="5"
-                inputmode="numeric"
-                placeholder="Min"
-                aria-label="Custom duration in minutes"
-              />
-              <span class="custom-min-unit">m</span>
+            <div class="custom-hm-pair">
+              <div class="custom-min-wrap">
+                <input
+                  id="task-custom-hours"
+                  type="number"
+                  min="0"
+                  max="12"
+                  step="1"
+                  inputmode="numeric"
+                  placeholder="0"
+                  aria-label="Custom duration hours"
+                />
+                <span class="custom-min-unit">hrs</span>
+              </div>
+              <div class="custom-min-wrap">
+                <input
+                  id="task-custom-minutes"
+                  type="number"
+                  min="0"
+                  max="59"
+                  step="5"
+                  inputmode="numeric"
+                  placeholder="0"
+                  aria-label="Custom duration minutes"
+                />
+                <span class="custom-min-unit">min</span>
+              </div>
             </div>
           </div>
         </div>
@@ -927,6 +962,6 @@
   <!-- Subtle Toast Notification -->
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script type="module" src="./app.js?v=12"></script>
+  <script type="module" src="./app.js?v=13"></script>
 </body>
 </html>

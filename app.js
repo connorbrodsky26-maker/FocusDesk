@@ -57,13 +57,16 @@ const state = {
   diningFetching: new Set(),
 
   activeTab: "focus", // "focus" | "plan"
-  planDayOffset: 0, // -1 (Yesterday) .. +6
+  planDayOffset: 0, // -1 (Yesterday) .. +30
   reflowAnchorDateKey: null,
   reflowAnchorMin: null,
   latestSevenDayPlan: null,
   highlightOverflow: false,
   dismissedOverloadSig: null,
   moveRunSourceOffset: null,
+  pullForwardTomorrow: false,
+  chillConfirmedDateKey: null,
+  carouselScope: "today", // "today" | "all"
 
   undoStack: [],
   redoStack: [],
@@ -114,6 +117,7 @@ const dom = {
   mealsStrip: document.getElementById("meals-strip"),
   btnOpenMealsSheet: document.getElementById("btn-open-meals-sheet"),
   mealsSummaryText: document.getElementById("meals-summary-text"),
+  pullForwardPill: document.getElementById("pull-forward-pill"),
   focusCardSlot: document.getElementById("focus-card-slot"),
   btnUndo: document.getElementById("btn-undo"),
   btnRedo: document.getElementById("btn-redo"),
@@ -143,7 +147,9 @@ const dom = {
 
   // Carousel Overlay
   carouselView: document.getElementById("carousel-view"),
+  carouselTitle: document.getElementById("carousel-title"),
   carouselCounter: document.getElementById("carousel-counter"),
+  carouselScopeToggle: document.getElementById("carousel-scope-toggle"),
   btnCarouselAdd: document.getElementById("btn-carousel-add"),
   btnCarouselClose: document.getElementById("btn-carousel-close"),
   carouselStage: document.getElementById("carousel-stage"),
@@ -203,20 +209,26 @@ const dom = {
   taskModalTitle: document.getElementById("task-modal-title"),
   btnTaskModalClose: document.getElementById("btn-task-modal-close"),
   taskForm: document.getElementById("task-form"),
+  modalModeToggle: document.getElementById("modal-mode-toggle"),
+  eventTypeGroup: document.getElementById("event-type-group"),
+  eventTypePills: document.getElementById("event-type-pills"),
+  taskTitleLabel: document.getElementById("task-title-label"),
   taskTitleInput: document.getElementById("task-title-input"),
+  taskCourseGroup: document.getElementById("task-course-group"),
   taskCoursePills: document.getElementById("task-course-pills"),
+  taskDateLabel: document.getElementById("task-date-label"),
   taskDuePills: document.getElementById("task-due-pills"),
   taskDatePickerWrap: document.getElementById("task-date-picker-wrap"),
   taskDateInput: document.getElementById("task-date-input"),
-  taskFixedPlanCard: document.getElementById("task-fixed-plan-card"),
-  taskFixedTimeToggle: document.getElementById("task-fixed-time-toggle"),
-  taskFixedStartWrap: document.getElementById("task-fixed-start-wrap"),
-  taskFixedStartTime: document.getElementById("task-fixed-start-time"),
+  eventStartTimeRow: document.getElementById("event-start-time-row"),
+  eventStartTime: document.getElementById("event-start-time"),
   taskSpecificTimeRow: document.getElementById("task-specific-time-row"),
   taskSpecificTimeToggle: document.getElementById("task-specific-time-toggle"),
   taskTimeInput: document.getElementById("task-time-input"),
+  taskDurationLabel: document.getElementById("task-duration-label"),
   taskDurationPills: document.getElementById("task-duration-pills"),
-  taskCustomDuration: document.getElementById("task-custom-duration"),
+  taskCustomHours: document.getElementById("task-custom-hours"),
+  taskCustomMinutes: document.getElementById("task-custom-minutes"),
   taskAllAtOnceCard: document.getElementById("task-all-at-once-card"),
   taskAllAtOnce: document.getElementById("task-all-at-once"),
   taskIsStarred: document.getElementById("task-is-starred"),
@@ -555,21 +567,92 @@ function getNextRoundedHalfHourHHMM(now = new Date()) {
   return `${pad2(Math.floor(clamped / 60))}:${pad2(clamped % 60)}`;
 }
 
+function isTestItem(task) {
+  return Boolean(task && task.item_type === "test");
+}
+
+function isScheduledEventOrTest(task) {
+  return Boolean(task && (task.item_type === "test" || task.item_type === "event" || task.is_fixed_time));
+}
+
+function isPersonalEventItem(task) {
+  return Boolean(isScheduledEventOrTest(task) && !isTestItem(task));
+}
+
 function isFixedPersonalPlan(task) {
-  return Boolean(task && task.is_fixed_time && String(task.course || "").toLowerCase() === "personal");
+  return isPersonalEventItem(task);
+}
+
+function formatTestDisplayTitle(task) {
+  const title = String(task?.title || "").trim();
+  const course = String(task?.course || "").trim();
+  if (!course || course.toLowerCase() === "personal") return title;
+  if (title.toLowerCase().includes(course.toLowerCase())) return title;
+  return `${course} — ${title}`;
+}
+
+function formatTestCalendarTitle(task) {
+  const title = String(task?.title || "").trim();
+  const course = String(task?.course || "").trim();
+  if (!course || course.toLowerCase() === "personal") return `TEST: ${title}`;
+  return `TEST: ${course} — ${title}`;
+}
+
+function formatGapEventDisplayName(task) {
+  const title = String(task?.title || "").trim();
+  if (isTestItem(task)) {
+    const course = String(task?.course || "").trim();
+    if (course && course.toLowerCase() !== "personal" && !title.toLowerCase().includes(course.toLowerCase())) {
+      return `${course} ${title}`;
+    }
+  }
+  return title;
+}
+
+function formatScheduledEventLabel(dueIso, now = new Date()) {
+  const dt = new Date(dueIso);
+  if (Number.isNaN(dt.getTime())) return "Scheduled";
+  const todayKey = toLocalDateKey(now);
+  const tomorrowKey = toLocalDateKey(addLocalDays(now, 1));
+  const dueKey = toLocalDateKey(dt);
+  const timeStr = formatTime12hFromDate(dt);
+  if (dueKey === todayKey) return `Today · ${timeStr}`;
+  if (dueKey === tomorrowKey) return `Tomorrow · ${timeStr}`;
+  const sameYear = dt.getFullYear() === now.getFullYear();
+  const datePart = dt.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" })
+  });
+  return `${datePart} · ${timeStr}`;
 }
 
 function normalizeTask(row) {
+  const rawType = String(row.item_type || "").toLowerCase();
+  let itemType = "task";
+  if (rawType === "test") {
+    itemType = "test";
+  } else if (rawType === "event") {
+    itemType = "event";
+  } else if (Boolean(row.is_fixed_time)) {
+    itemType = "event";
+  }
+
+  const isFixedTime = itemType === "test" || itemType === "event" || Boolean(row.is_fixed_time);
+  const course = itemType === "event" ? "Personal" : (row.course || "Personal");
+
   return {
     id: row.id,
     user_id: row.user_id,
     title: row.title || "",
-    course: row.course || "Personal",
+    course,
     due_at: row.due_at || new Date().toISOString(),
     duration_minutes: Math.max(1, Number(row.duration_minutes) || 30),
-    all_at_once: Boolean(row.all_at_once),
+    all_at_once: isFixedTime ? false : Boolean(row.all_at_once),
     is_starred: Boolean(row.is_starred),
-    is_fixed_time: Boolean(row.is_fixed_time),
+    item_type: itemType,
+    is_fixed_time: isFixedTime,
     status: row.status === "completed" ? "completed" : "active",
     sort_order: Number(row.sort_order) || 0,
     created_at: row.created_at || new Date().toISOString()
@@ -938,13 +1021,14 @@ function schedulePlannedEventsSync() {
   }, 1100);
 }
 
-function buildPlannedEventsRows(plan, userId, { pillars = state.pillars, settings = getSettings() } = {}) {
+function buildPlannedEventsRows(plan, userId, { pillars = state.pillars, settings = getSettings(), tasks = state.tasks } = {}) {
   const rows = [];
   if (!plan || !userId) return rows;
 
   const allowedTypes = new Set(["personal", "meal", "run", "study", "shower"]);
 
-  // 1. Everything except classes: 1 week ahead (offsets 0..6)
+  // 1. Standard schedule blocks (wake, sleep, meals, runs, study tasks, showers): 1 week ahead (offsets 0..6)
+  // Note: Fixed-time Test / Exam and Personal Plan items are exported cleanly up to 90 days out in section 3 below.
   for (let offset = 0; offset <= 6; offset++) {
     const dayPlan = plan.days[offset];
     if (!dayPlan) continue;
@@ -961,9 +1045,9 @@ function buildPlannedEventsRows(plan, userId, { pillars = state.pillars, setting
       end_at: wakeIso
     });
 
-    // Scheduled blocks: personal (including Personal study tasks for green color), meal, run, study, shower
+    // Scheduled blocks: flexible personal study tasks, meal, run, study, shower (skip fixed-time test/event to avoid duplicates with 90-day loop)
     for (const block of dayPlan.blocks) {
-      if (!allowedTypes.has(block.eventType)) continue;
+      if (!allowedTypes.has(block.eventType) || block.isFixedTime) continue;
       const exportedType = block.eventType === "study" && block.isPersonal ? "personal" : block.eventType;
       const isTaskBlock = block.eventType === "study" || block.eventType === "personal";
       rows.push({
@@ -1010,6 +1094,36 @@ function buildPlannedEventsRows(plan, userId, { pillars = state.pillars, setting
         end_at: dateFromDayAndMinute(dayDate, classEnd).toISOString()
       });
     }
+  }
+
+  // 3. Scheduled Tests / Exams & Personal Plans: up to 90 days out (offsets 0..89)
+  const horizonStartKey = toLocalDateKey(todayBase);
+  const horizonEndKey = toLocalDateKey(addLocalDays(todayBase, 89));
+  const upcomingScheduled = (tasks || [])
+    .filter((t) => t.status === "active" && isScheduledEventOrTest(t))
+    .sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
+
+  for (const item of upcomingScheduled) {
+    const startDt = new Date(item.due_at);
+    if (Number.isNaN(startDt.getTime())) continue;
+    const itemDateKey = toLocalDateKey(startDt);
+    if (itemDateKey < horizonStartKey || itemDateKey > horizonEndKey) continue;
+
+    const dur = Math.max(5, Math.round(item.duration_minutes || 60));
+    const endDt = new Date(startDt.getTime() + dur * 60000);
+    const isTest = isTestItem(item);
+
+    rows.push({
+      user_id: userId,
+      event_type: isTest ? "test" : "personal",
+      title: isTest ? formatTestCalendarTitle(item) : item.title,
+      location: "",
+      notes: isTest
+        ? `${item.course} scheduled exam (${formatDuration(dur)})`
+        : `Personal plan (${formatDuration(dur)})`,
+      start_at: startDt.toISOString(),
+      end_at: endDt.toISOString()
+    });
   }
 
   return rows;
@@ -1106,7 +1220,14 @@ async function syncPlannedEventsToSupabase({ forceGcal = false } = {}) {
     if (myVersion !== state.plannedSyncVersion) return { error: null };
 
     if (rows.length > 0) {
-      const insRes = await supabase.from("planned_events").insert(rows);
+      let insRes = await supabase.from("planned_events").insert(rows);
+      if (insRes.error && /check|event_type/i.test(insRes.error.message || "")) {
+        // Graceful fallback if Supabase planned_events_event_type_check hasn't added 'test' yet
+        const fallbackRows = rows.map((r) =>
+          r.event_type === "test" ? { ...r, event_type: "study" } : r
+        );
+        insRes = await supabase.from("planned_events").insert(fallbackRows);
+      }
       if (insRes.error) return { error: insRes.error };
     }
 
@@ -1195,9 +1316,9 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
     }
   }
 
-  // Also include today's upcoming fixed-time personal plans (10m transition buffer)
+  // Also include today's upcoming scheduled Tests / Exams and Personal Plans (10m transition buffer)
   for (const task of tasks || []) {
-    if (task.status !== "active" || !isFixedPersonalPlan(task)) continue;
+    if (task.status !== "active" || !isScheduledEventOrTest(task)) continue;
     const dueDate = new Date(task.due_at);
     if (Number.isNaN(dueDate.getTime()) || toLocalDateKey(dueDate) !== todayKey) continue;
     const startMin = dueDate.getHours() * 60 + dueDate.getMinutes();
@@ -1206,12 +1327,12 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
       upcoming.push({
         pillar: {
           id: task.id,
-          name: task.title,
+          name: formatGapEventDisplayName(task),
           start_time: `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`
         },
         walkOutMin,
         startMin,
-        kind: "personal"
+        kind: isTestItem(task) ? "test" : "personal"
       });
     }
   }
@@ -1304,56 +1425,140 @@ function buildOrderedQueue(tasks, now = new Date(), { alternate = true } = {}) {
   return result;
 }
 
+function getPullForwardTargetKey(studyTasks, now = new Date()) {
+  const todayKey = toLocalDateKey(now);
+  const tomorrowKey = toLocalDateKey(addLocalDays(now, 1));
+  const futureKeys = studyTasks
+    .filter((t) => !isTaskOverdue(t, now))
+    .map((t) => toLocalDateKey(new Date(t.due_at)))
+    .filter((k) => k > todayKey)
+    .sort();
+  if (futureKeys.length === 0) return null;
+  if (futureKeys.includes(tomorrowKey)) return tomorrowKey;
+  return futureKeys[0];
+}
+
 function computeFocusState(now = new Date()) {
+  const todayKey = toLocalDateKey(now);
   const allActiveTasks = state.tasks.filter((t) => t.status === "active");
-  // Exclude fixed-time personal plans from hijacking the Focus study card stack (keep editable in Day Plan & All Tasks)
-  const studyTasks = allActiveTasks.filter((t) => !isFixedPersonalPlan(t));
-  const fixedPlans = allActiveTasks
-    .filter((t) => isFixedPersonalPlan(t))
+
+  // NEVER show Test / Exam or Personal Plan items in the Focus flashcard deck
+  const studyTasks = allActiveTasks.filter((t) => !isScheduledEventOrTest(t));
+  const scheduledItems = allActiveTasks
+    .filter((t) => isScheduledEventOrTest(t))
     .sort(compareByDueAndCreated);
 
-  const gap = getActiveGapContext(state.pillars, now, allActiveTasks);
-  const openQueue = buildOrderedQueue(studyTasks, now, { alternate: true });
+  const todayStudyTasks = studyTasks.filter(
+    (t) => isTaskOverdue(t, now) || toLocalDateKey(new Date(t.due_at)) <= todayKey
+  );
+  const futureStudyTasks = studyTasks.filter(
+    (t) => !isTaskOverdue(t, now) && toLocalDateKey(new Date(t.due_at)) > todayKey
+  );
+  const todayScheduledItems = scheduledItems.filter(
+    (t) => toLocalDateKey(new Date(t.due_at)) === todayKey
+  );
 
-  if (studyTasks.length === 0) {
+  const pullForwardTargetKey = getPullForwardTargetKey(studyTasks, now);
+  const pulledTasks =
+    state.pullForwardTomorrow && pullForwardTargetKey
+      ? futureStudyTasks.filter((t) => toLocalDateKey(new Date(t.due_at)) === pullForwardTargetKey)
+      : [];
+
+  // Default Focus queue strictly shows Overdue + Today tasks unless user opts into Pull Forward
+  const focusEligibleTasks = state.pullForwardTomorrow
+    ? [...todayStudyTasks, ...pulledTasks]
+    : todayStudyTasks;
+
+  const gap = getActiveGapContext(state.pillars, now, allActiveTasks);
+  const openQueue = buildOrderedQueue(focusEligibleTasks, now, { alternate: true });
+  const todayStudyQueue = buildOrderedQueue(todayStudyTasks, now, { alternate: true });
+
+  const todayTaskCount = todayStudyTasks.length;
+  const hasFutureTasks = futureStudyTasks.length > 0;
+  const pullForwardActive = Boolean(state.pullForwardTomorrow);
+
+  const buildTodayCarousel = (firstTask = null) => {
+    const baseStudy = firstTask
+      ? [firstTask, ...todayStudyQueue.filter((t) => t.id !== firstTask.id)]
+      : todayStudyQueue;
+    return [...baseStudy, ...todayScheduledItems];
+  };
+
+  if (focusEligibleTasks.length === 0) {
+    if (hasFutureTasks) {
+      const mode = state.chillConfirmedDateKey === todayKey ? "chill" : "done_today";
+      return {
+        mode,
+        gap,
+        focusTask: null,
+        sliceMinutes: null,
+        carouselQueue: buildTodayCarousel(),
+        todayCarouselItems: buildTodayCarousel(),
+        activeCount: todayTaskCount,
+        todayTaskCount,
+        hasFutureTasks,
+        pullForwardActive,
+        pullForwardTargetKey
+      };
+    }
+
     return {
       mode: "empty",
       gap,
       focusTask: null,
       sliceMinutes: null,
-      carouselQueue: fixedPlans,
-      activeCount: allActiveTasks.length
+      carouselQueue: buildTodayCarousel(),
+      todayCarouselItems: buildTodayCarousel(),
+      activeCount: todayTaskCount,
+      todayTaskCount,
+      hasFutureTasks: false,
+      pullForwardActive,
+      pullForwardTargetKey
     };
   }
 
   const bypassBreak = gap.isGap && state.bypassBreakGapKey === gap.gapKey;
 
   if (gap.isGap && !bypassBreak) {
-    const gapQueue = buildOrderedQueue(studyTasks, now, { alternate: false });
+    const gapQueue = buildOrderedQueue(focusEligibleTasks, now, { alternate: false });
 
     const fitting = gapQueue.find((t) => t.duration_minutes <= gap.availableMinutes);
     if (fitting) {
-      const carouselQueue = [fitting, ...openQueue.filter((t) => t.id !== fitting.id), ...fixedPlans];
+      const todayCarouselItems = buildTodayCarousel(
+        todayStudyTasks.some((t) => t.id === fitting.id) ? fitting : null
+      );
       return {
         mode: "task",
         gap,
         focusTask: fitting,
         sliceMinutes: null,
-        carouselQueue,
-        activeCount: allActiveTasks.length
+        carouselQueue: todayCarouselItems,
+        todayCarouselItems,
+        activeCount: todayTaskCount,
+        todayTaskCount,
+        hasFutureTasks,
+        pullForwardActive,
+        pullForwardTargetKey
       };
     }
 
     const sliceable = gapQueue.find((t) => !t.all_at_once);
     if (sliceable) {
-      const carouselQueue = [sliceable, ...openQueue.filter((t) => t.id !== sliceable.id), ...fixedPlans];
+      const todayCarouselItems = buildTodayCarousel(
+        todayStudyTasks.some((t) => t.id === sliceable.id) ? sliceable : null
+      );
       return {
         mode: "task",
         gap,
         focusTask: sliceable,
         sliceMinutes: gap.availableMinutes,
-        carouselQueue,
-        activeCount: allActiveTasks.length
+        carouselQueue: todayCarouselItems,
+        todayCarouselItems,
+        activeCount: todayTaskCount,
+        todayTaskCount,
+        hasFutureTasks,
+        pullForwardActive,
+        pullForwardTargetKey
       };
     }
 
@@ -1362,18 +1567,33 @@ function computeFocusState(now = new Date()) {
       gap,
       focusTask: null,
       sliceMinutes: null,
-      carouselQueue: [...openQueue, ...fixedPlans],
-      activeCount: allActiveTasks.length
+      carouselQueue: buildTodayCarousel(),
+      todayCarouselItems: buildTodayCarousel(),
+      activeCount: todayTaskCount,
+      todayTaskCount,
+      hasFutureTasks,
+      pullForwardActive,
+      pullForwardTargetKey
     };
   }
+
+  const topTask = openQueue[0];
+  const todayCarouselItems = buildTodayCarousel(
+    todayStudyTasks.some((t) => t.id === topTask?.id) ? topTask : null
+  );
 
   return {
     mode: "task",
     gap,
-    focusTask: openQueue[0],
+    focusTask: topTask,
     sliceMinutes: null,
-    carouselQueue: [...openQueue, ...fixedPlans],
-    activeCount: allActiveTasks.length
+    carouselQueue: todayCarouselItems,
+    todayCarouselItems,
+    activeCount: todayTaskCount,
+    todayTaskCount,
+    hasFutureTasks,
+    pullForwardActive,
+    pullForwardTargetKey
   };
 }
 
@@ -1636,13 +1856,20 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       : null;
 
   const runDayOffsets = selectRunDaysForWeek(todayDate, pillars, tasks, settings);
+  const runsPerWeek = Math.max(0, Math.min(7, Math.round(Number(settings.runs_per_week) ?? 2)));
+  const preferredRunDaysSet = new Set(Array.isArray(settings.preferred_run_days) ? settings.preferred_run_days : [3, 6]);
 
-  // Separate fixed-time personal plans (hard immovable pillars) from auto-slotted study tasks
+  // Separate fixed-time Tests / Exams & Personal Plans (hard immovable pillars) from auto-slotted study tasks
   const activeTasks = tasks.filter((t) => t.status === "active");
-  const fixedPersonalPlans = activeTasks.filter((t) => isFixedPersonalPlan(t));
-  const autoSlotTasks = activeTasks.filter((t) => !isFixedPersonalPlan(t));
+  const scheduledEventsAndTests = activeTasks.filter((t) => isScheduledEventOrTest(t));
+  const autoSlotTasks = activeTasks.filter((t) => !isScheduledEventOrTest(t));
 
-  // Build ordered active task pool for slotting across Days 0..6
+  // Optional pull-forward target date when user explicitly toggles "Pull Forward Tomorrow's Tasks"
+  const pullForwardTargetKey = state.pullForwardTomorrow
+    ? getPullForwardTargetKey(autoSlotTasks, now)
+    : null;
+
+  // Build ordered active task pool for slotting across Days 0..30
   const orderedActive = buildOrderedQueue(autoSlotTasks, now, { alternate: true });
   const taskPool = orderedActive.map((t) => {
     const dueDate = new Date(t.due_at);
@@ -1660,8 +1887,8 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 
   const days = {};
 
-  // Build Yesterday (-1) as light context + Days 0..6 full auto-plan
-  for (let offset = -1; offset <= 6; offset++) {
+  // Build Yesterday (-1) as light context + Days 0..30 (so upcoming tests/plans & weeks preview accurately)
+  for (let offset = -1; offset <= 30; offset++) {
     const dayDate = addLocalDays(todayDate, offset);
     const dateKey = toLocalDateKey(dayDate);
     const wakeInfo = computeDynamicWakeInfo(dayDate, pillars, settings);
@@ -1686,10 +1913,10 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     const studyStartMin = offset === 0 ? Math.max(effectiveStart, nowRoundedUpMin) : effectiveStart;
 
     const blocks = [];
-    const busyForFixed = []; // [start, end] occupied by classes/fixed personal/showers/meals/runs
-    const busyForStudy = []; // includes breathing gaps after classes, fixed personal plans, & runs
+    const busyForFixed = []; // [start, end] occupied by classes/tests/personal plans/showers/meals/runs
+    const busyForStudy = []; // includes breathing gaps after classes, tests, personal plans, & runs
 
-    // 1. Classes + Walk Buffers (excluded from planned_events, marked In iPhone Cal)
+    // 1. Classes + Walk Buffers (exported separately for 3 weeks in buildPlannedEventsRows)
     for (const pillar of wakeInfo.dayClasses) {
       const walkBuf = Number.isFinite(pillar.walk_buffer_minutes) ? pillar.walk_buffer_minutes : 15;
       const classStart = parseHHMM(pillar.start_time);
@@ -1729,34 +1956,57 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       busyForStudy.push([firstEnd, showerEnd + 10]);
     }
 
-    // 2B. Hard, Immovable Fixed-Time Personal Plans (scheduled BEFORE meals, runs, and study tasks)
-    const dayFixedPlans = fixedPersonalPlans
+    // 2B. Hard, Immovable Scheduled Tests / Exams & Personal Plans (scheduled BEFORE meals, runs, and study tasks)
+    const dayFixedEvents = scheduledEventsAndTests
       .filter((t) => toLocalDateKey(new Date(t.due_at)) === dateKey)
       .sort((a, b) => new Date(a.due_at).getTime() - new Date(b.due_at).getTime());
 
-    for (const planTask of dayFixedPlans) {
+    for (const planTask of dayFixedEvents) {
       const dueDate = new Date(planTask.due_at);
       const startMin = dueDate.getHours() * 60 + dueDate.getMinutes();
-      const dur = Math.max(5, Math.round(planTask.duration_minutes || 30));
+      const dur = Math.max(5, Math.round(planTask.duration_minutes || 60));
       const endMin = startMin + dur;
+      const isTest = isTestItem(planTask);
 
-      blocks.push({
-        eventType: "personal",
-        taskId: planTask.id,
-        task: planTask,
-        isPersonal: true,
-        isFixedTime: true,
-        isStarred: Boolean(planTask.is_starred),
-        title: planTask.title,
-        icsTitle: planTask.title,
-        location: "",
-        notes: `Pinned personal plan (${formatDuration(dur)})`,
-        startMin,
-        endMin,
-        durationMin: dur,
-        meta: `${formatDuration(dur)} · Personal plan`,
-        badge: "Pinned"
-      });
+      if (isTest) {
+        blocks.push({
+          eventType: "test",
+          taskId: planTask.id,
+          task: planTask,
+          isPersonal: false,
+          isTest: true,
+          isFixedTime: true,
+          isStarred: Boolean(planTask.is_starred),
+          title: formatTestDisplayTitle(planTask),
+          icsTitle: formatTestCalendarTitle(planTask),
+          location: "",
+          notes: `${planTask.course} scheduled exam (${formatDuration(dur)})`,
+          startMin,
+          endMin,
+          durationMin: dur,
+          meta: `${planTask.course} · ${formatDuration(dur)}`,
+          badge: "Test"
+        });
+      } else {
+        blocks.push({
+          eventType: "personal",
+          taskId: planTask.id,
+          task: planTask,
+          isPersonal: true,
+          isTest: false,
+          isFixedTime: true,
+          isStarred: Boolean(planTask.is_starred),
+          title: planTask.title,
+          icsTitle: planTask.title,
+          location: "",
+          notes: `Personal plan (${formatDuration(dur)})`,
+          startMin,
+          endMin,
+          durationMin: dur,
+          meta: `${formatDuration(dur)} · Personal plan`,
+          badge: "Personal"
+        });
+      }
 
       busyForFixed.push([startMin, endMin]);
       busyForStudy.push([startMin, endMin + 10]);
@@ -1814,7 +2064,13 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 
     // 4. Protected 130m Run Block split into actual 60m Run (+10m prep buffer before) & separate 60m Post-Run Shower
     let hasRun = false;
-    if (offset >= 0 && runDayOffsets.has(offset)) {
+    const isRunDay =
+      offset >= 0 &&
+      (offset <= 6
+        ? runDayOffsets.has(offset)
+        : runsPerWeek > 0 && preferredRunDaysSet.has(dayDate.getDay()));
+
+    if (isRunDay) {
       const runSlot = findRunSlot(effectiveStart, preferredStudyEndMin, busyForFixed);
       if (runSlot) {
         hasRun = true;
@@ -1850,7 +2106,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       }
     }
 
-    // 5. Anti-Fatigue Study Task Slotting (Only for Today 0..6, not Yesterday -1)
+    // 5. Anti-Fatigue Study Task Slotting (Current-day-only on Today unless Pull Forward is toggled ON)
     let sleepStatus = "optimal"; // "optimal" | "flexed" | "overload"
     let actualShowerStart = preferredStudyEndMin;
     let actualBedMin = preferredBedMin;
@@ -1935,8 +2191,10 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       // Pass 1A: Slot tasks due on or before this day inside preferred 8h sleep window (starting from studyStartMin)
       slotItemsIntoRange(studyStartMin, preferredStudyEndMin, (item) => item.dueKey <= dateKey);
 
-      // Pass 1B: Gently pull forward upcoming tasks into spare healthy capacity before 8h sleep cutoff
-      slotItemsIntoRange(studyStartMin, preferredStudyEndMin, (item) => item.dueKey > dateKey);
+      // Pass 1B: On Today ONLY, if user explicitly toggled "Pull Forward Tomorrow's Tasks", fill open healthy slots with tomorrow's tasks
+      if (offset === 0 && state.pullForwardTomorrow && pullForwardTargetKey) {
+        slotItemsIntoRange(studyStartMin, preferredStudyEndMin, (item) => item.dueKey === pullForwardTargetKey);
+      }
 
       // Check if any tasks due on/before this day STILL remain unscheduled
       const urgentRemaining = () => taskPool.filter((item) => item.remaining > 0 && item.dueKey <= dateKey);
@@ -2351,16 +2609,21 @@ function handleLaterTodayRequest(task) {
 }
 
 async function createTask(payload) {
+  const itemType =
+    payload.item_type === "test" || payload.item_type === "event" ? payload.item_type : "task";
+  const isFixed = itemType === "test" || itemType === "event" || Boolean(payload.is_fixed_time);
+
   const newTask = normalizeTask({
     id: generateUUID(),
     user_id: state.user?.id,
     title: payload.title,
-    course: payload.course,
+    course: itemType === "event" ? "Personal" : payload.course,
     due_at: payload.due_at,
     duration_minutes: payload.duration_minutes,
-    all_at_once: payload.all_at_once,
+    all_at_once: isFixed ? false : payload.all_at_once,
     is_starred: payload.is_starred,
-    is_fixed_time: Boolean(payload.is_fixed_time),
+    item_type: itemType,
+    is_fixed_time: isFixed,
     status: "active",
     sort_order: 0,
     created_at: new Date().toISOString()
@@ -2370,7 +2633,14 @@ async function createTask(payload) {
   saveTasksToCache();
   recomputePlanAndRender({ animateEnter: true, scheduleSync: true, checkOverloadModal: true });
 
-  await runSupabaseWrite(() => supabase.from("tasks").insert(newTask));
+  await runSupabaseWrite(async () => {
+    const res = await supabase.from("tasks").insert(newTask);
+    if (res.error && /item_type/i.test(res.error.message || "")) {
+      const { item_type: _omit, ...legacyRow } = newTask;
+      return supabase.from("tasks").insert(legacyRow);
+    }
+    return res;
+  });
 }
 
 async function updateTask(taskId, payload) {
@@ -2378,35 +2648,45 @@ async function updateTask(taskId, payload) {
   if (idx === -1) return;
 
   const before = { ...state.tasks[idx] };
-  const after = {
+  const itemType =
+    payload.item_type === "test" || payload.item_type === "event" ? payload.item_type : "task";
+  const isFixed = itemType === "test" || itemType === "event" || Boolean(payload.is_fixed_time);
+
+  const after = normalizeTask({
     ...before,
     title: payload.title,
-    course: payload.course,
+    course: itemType === "event" ? "Personal" : payload.course,
     due_at: payload.due_at,
     duration_minutes: payload.duration_minutes,
-    all_at_once: payload.all_at_once,
+    all_at_once: isFixed ? false : payload.all_at_once,
     is_starred: payload.is_starred,
-    is_fixed_time: Boolean(payload.is_fixed_time)
-  };
+    item_type: itemType,
+    is_fixed_time: isFixed
+  });
 
   state.tasks[idx] = after;
   saveTasksToCache();
   recomputePlanAndRender({ scheduleSync: true, checkOverloadModal: true });
 
-  await runSupabaseWrite(() =>
-    supabase
-      .from("tasks")
-      .update({
-        title: after.title,
-        course: after.course,
-        due_at: after.due_at,
-        duration_minutes: after.duration_minutes,
-        all_at_once: after.all_at_once,
-        is_starred: after.is_starred,
-        is_fixed_time: after.is_fixed_time
-      })
-      .eq("id", taskId)
-  );
+  const updateFields = {
+    title: after.title,
+    course: after.course,
+    due_at: after.due_at,
+    duration_minutes: after.duration_minutes,
+    all_at_once: after.all_at_once,
+    is_starred: after.is_starred,
+    item_type: after.item_type,
+    is_fixed_time: after.is_fixed_time
+  };
+
+  await runSupabaseWrite(async () => {
+    const res = await supabase.from("tasks").update(updateFields).eq("id", taskId);
+    if (res.error && /item_type/i.test(res.error.message || "")) {
+      const { item_type: _omit, ...legacyFields } = updateFields;
+      return supabase.from("tasks").update(legacyFields).eq("id", taskId);
+    }
+    return res;
+  });
 }
 
 async function deleteTask(taskId) {
@@ -2481,19 +2761,83 @@ function syncMealsStripUI() {
 
 function renderMain({ animateEnter = false } = {}) {
   const now = new Date();
+  const todayKey = toLocalDateKey(now);
   const focus = computeFocusState(now);
 
-  dom.allTasksCount.textContent = String(focus.activeCount);
+  dom.allTasksCount.textContent = String(focus.todayTaskCount);
+
+  if (dom.pullForwardPill) {
+    dom.pullForwardPill.hidden = !state.pullForwardTomorrow;
+  }
 
   if (focus.gap.isGap) {
     dom.contextPill.classList.add("is-gap");
     dom.contextPillText.textContent =
-      focus.gap.kind === "personal"
+      focus.gap.kind === "personal" || focus.gap.kind === "test"
         ? `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name}`
         : `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name} walk-out`;
   } else {
     dom.contextPill.classList.remove("is-gap");
     dom.contextPillText.textContent = "Open Study Block";
+  }
+
+  if (focus.mode === "chill") {
+    dom.focusCardSlot.innerHTML = `
+      <article class="focus-card state-card ${animateEnter ? "anim-enter" : ""}">
+        <div class="state-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 6L9 17l-5-5"></path>
+          </svg>
+        </div>
+        <h2>You're off the clock for today — go chill</h2>
+        <p>Everything due today is done. Enjoy your open time guilt-free.</p>
+        <button id="btn-chill-pull-forward" type="button" class="state-link-btn">
+          Changed your mind? Pull forward tomorrow's tasks
+        </button>
+      </article>
+    `;
+
+    document.getElementById("btn-chill-pull-forward")?.addEventListener("click", () => {
+      state.pullForwardTomorrow = true;
+      state.chillConfirmedDateKey = null;
+      recomputePlanAndRender({ animateEnter: true, scheduleSync: true });
+    });
+    return;
+  }
+
+  if (focus.mode === "done_today") {
+    dom.focusCardSlot.innerHTML = `
+      <article class="focus-card state-card ${animateEnter ? "anim-enter" : ""}">
+        <div class="state-icon" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+        </div>
+        <h2>All done for today!</h2>
+        <p>Today's tasks are finished. Rest up for tonight, or pull tomorrow's tasks into your open slots.</p>
+        <div class="state-actions-stack">
+          <button id="btn-done-chill" type="button" class="btn btn-primary btn-full">
+            I'm Done — Time to Chill
+          </button>
+          <button id="btn-pull-forward-tomorrow" type="button" class="btn btn-secondary btn-full">
+            Pull Forward Tomorrow's Tasks
+          </button>
+        </div>
+      </article>
+    `;
+
+    document.getElementById("btn-done-chill")?.addEventListener("click", () => {
+      state.chillConfirmedDateKey = todayKey;
+      state.pullForwardTomorrow = false;
+      recomputePlanAndRender({ animateEnter: true, scheduleSync: true });
+    });
+
+    document.getElementById("btn-pull-forward-tomorrow")?.addEventListener("click", () => {
+      state.pullForwardTomorrow = true;
+      state.chillConfirmedDateKey = null;
+      recomputePlanAndRender({ animateEnter: true, scheduleSync: true });
+    });
+    return;
   }
 
   if (focus.mode === "empty") {
@@ -2641,7 +2985,7 @@ function renderDayPlan() {
   // Update toolbar
   dom.btnPlanDayLabel.textContent = formatDayPlanHeaderLabel(dayPlan);
   dom.btnPlanPrev.disabled = state.planDayOffset <= -1;
-  dom.btnPlanNext.disabled = state.planDayOffset >= 6;
+  dom.btnPlanNext.disabled = state.planDayOffset >= 30;
 
   // Sleep Flex / Overload Banner
   if (dayPlan.sleepStatus === "flexed") {
@@ -2699,6 +3043,7 @@ function renderDayPlan() {
     if (block.eventType === "meal") typeClass = "plan-card-meal";
     else if (block.eventType === "run") typeClass = "plan-card-run";
     else if (block.eventType === "shower") typeClass = "plan-card-shower";
+    else if (block.eventType === "test") typeClass = "plan-card-test";
     else if (block.eventType === "personal") typeClass = "plan-card-personal";
     else if (block.eventType === "study") {
       typeClass = block.isPersonal ? "plan-card-personal" : "plan-card-academic";
@@ -2727,7 +3072,7 @@ function renderDayPlan() {
       </div>
     `;
 
-    if ((block.eventType === "study" || block.eventType === "personal") && block.task) {
+    if ((block.eventType === "study" || block.eventType === "personal" || block.eventType === "test") && block.task) {
       card.addEventListener("click", () => {
         openTaskModal(block.task);
       });
@@ -2906,19 +3251,178 @@ function recomputePlanAndRender({ animateEnter = false, scheduleSync = false, ch
 }
 
 // ============================================================================
-// HORIZONTAL PEEK CAROUSEL ("ALL TASKS") — V1 PRESERVED
+// HORIZONTAL PEEK CAROUSEL ("TODAY'S TASKS" | "ALL UPCOMING")
 // ============================================================================
+function syncCarouselScopeUI() {
+  const isAll = state.carouselScope === "all";
+  if (dom.carouselTitle) {
+    dom.carouselTitle.textContent = isAll ? "All Upcoming" : "Today's Tasks";
+  }
+  if (dom.carouselScopeToggle) {
+    dom.carouselScopeToggle.querySelectorAll("[data-carousel-scope]").forEach((btn) => {
+      const active = btn.dataset.carouselScope === state.carouselScope;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+  }
+}
+
+function formatCarouselDayDividerLabel(bucketKey, now = new Date()) {
+  if (bucketKey === "0000-OVERDUE") return "Overdue";
+  const todayKey = toLocalDateKey(now);
+  const [y, m, d] = bucketKey.split("-").map(Number);
+  const dt = new Date(y, m - 1, d, 12, 0, 0, 0);
+  const monthDay = dt.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  if (bucketKey === todayKey) return `Today · ${monthDay}`;
+  const weekday = dt.toLocaleDateString(undefined, { weekday: "short" });
+  return `${weekday} · ${monthDay}`;
+}
+
+function buildAllUpcomingCarouselEntries(now = new Date()) {
+  const todayKey = toLocalDateKey(now);
+  const allActive = state.tasks.filter((t) => t.status === "active");
+
+  // Keep all active tasks + today's and future scheduled Tests / Personal Plans
+  const eligible = allActive.filter((t) => {
+    if (!isScheduledEventOrTest(t)) return true;
+    const key = toLocalDateKey(new Date(t.due_at));
+    return key >= todayKey;
+  });
+
+  const buckets = new Map();
+  for (const item of eligible) {
+    const isFixed = isScheduledEventOrTest(item);
+    const key = !isFixed && isTaskOverdue(item, now) ? "0000-OVERDUE" : toLocalDateKey(new Date(item.due_at));
+    if (!buckets.has(key)) buckets.set(key, []);
+    buckets.get(key).push(item);
+  }
+
+  const sortedKeys = Array.from(buckets.keys()).sort();
+  const entries = [];
+
+  for (const key of sortedKeys) {
+    const items = buckets.get(key);
+    const fixedItems = items
+      .filter((t) => isScheduledEventOrTest(t))
+      .sort(compareByDueAndCreated);
+    const studyItems = sortBucketTasks(
+      items.filter((t) => !isScheduledEventOrTest(t)),
+      { alternate: true }
+    );
+    const ordered = [...fixedItems, ...studyItems];
+
+    if (ordered.length > 0) {
+      entries.push({
+        kind: "divider",
+        bucketKey: key,
+        label: formatCarouselDayDividerLabel(key, now),
+        isOverdue: key === "0000-OVERDUE",
+        isToday: key === todayKey
+      });
+      for (const task of ordered) {
+        entries.push({ kind: "card", task });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function createCarouselCardElement(task, cardIndex, focus, now) {
+  const isTest = isTestItem(task);
+  const isPersonalEvent = isPersonalEventItem(task);
+  const isScheduled = isTest || isPersonalEvent;
+  const overdue = !isScheduled && isTaskOverdue(task, now);
+  const dueText = isScheduled ? formatScheduledEventLabel(task.due_at, now) : formatDueLabel(task.due_at, now);
+  const isPersonal = task.course.toLowerCase() === "personal";
+  const isSlice = !isScheduled && focus.sliceMinutes && focus.focusTask?.id === task.id;
+
+  const card = document.createElement("button");
+  card.type = "button";
+  card.role = "listitem";
+  const extraClass = isTest ? "is-test-card" : isPersonalEvent ? "is-personal-event-card" : "";
+  card.className = `carousel-card ${extraClass} ${task.is_starred ? "is-starred" : ""}`.trim();
+  card.dataset.taskId = task.id;
+  card.dataset.index = String(cardIndex);
+
+  const footerLeft = isTest
+    ? "Test / Exam"
+    : isPersonalEvent
+      ? "Personal Plan"
+      : `#${cardIndex + 1} in queue`;
+
+  card.innerHTML = `
+    <div class="card-header-row">
+      <span class="course-chip ${isPersonal ? "is-personal" : ""}">${escapeHtml(task.course)}</span>
+      <div class="card-header-right">
+        ${task.is_starred ? starSvgMarkup() : ""}
+        <span class="duration-pill">${escapeHtml(formatDuration(task.duration_minutes))}</span>
+      </div>
+    </div>
+
+    <div class="card-badges-row">
+      <span class="due-label ${overdue ? "is-overdue-text" : ""}">${escapeHtml(dueText)}</span>
+      ${overdue ? '<span class="badge badge-overdue">Overdue</span>' : ""}
+      ${isTest ? '<span class="badge badge-test">Test</span>' : ""}
+      ${isPersonalEvent ? '<span class="badge badge-pinned">Pinned</span>' : ""}
+      ${!isScheduled && task.all_at_once ? '<span class="badge badge-all-at-once">All-at-once</span>' : ""}
+      ${isSlice ? `<span class="badge badge-slice">Start first ${focus.sliceMinutes}m</span>` : ""}
+    </div>
+
+    <div class="carousel-card-title">${escapeHtml(task.title)}</div>
+
+    <div class="carousel-card-footer">
+      <span>${escapeHtml(footerLeft)}</span>
+      <span class="tap-edit-label">Edit</span>
+    </div>
+  `;
+
+  card.addEventListener("click", () => {
+    const trackRect = dom.carouselTrack.getBoundingClientRect();
+    const trackCenter = trackRect.left + trackRect.width / 2;
+    const cardRect = card.getBoundingClientRect();
+    const cardCenter = cardRect.left + cardRect.width / 2;
+    const dist = Math.abs(cardCenter - trackCenter);
+
+    if (dist <= cardRect.width * 0.28) {
+      openTaskModal(task);
+    } else {
+      card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    }
+  });
+
+  return card;
+}
+
 function renderCarousel(preserveScrollIndex = null) {
   const now = new Date();
   const focus = computeFocusState(now);
-  const queue = focus.carouselQueue;
+  syncCarouselScopeUI();
 
   dom.carouselTrack.innerHTML = "";
 
-  if (queue.length === 0) {
+  const isAllScope = state.carouselScope === "all";
+  const entries = isAllScope
+    ? buildAllUpcomingCarouselEntries(now)
+    : focus.todayCarouselItems.map((task) => ({ kind: "card", task }));
+
+  const cardCount = entries.filter((e) => e.kind === "card").length;
+
+  if (cardCount === 0) {
     dom.carouselStage.hidden = true;
     dom.carouselHint.hidden = true;
     dom.carouselEmpty.hidden = false;
+    const emptyTitle = dom.carouselEmpty.querySelector(".empty-title");
+    const emptySub = dom.carouselEmpty.querySelector(".empty-sub");
+    if (emptyTitle && emptySub) {
+      if (isAllScope) {
+        emptyTitle.textContent = "No upcoming tasks or events";
+        emptySub.textContent = "Your schedule is completely clear.";
+      } else {
+        emptyTitle.textContent = "Nothing left for today";
+        emptySub.textContent = "Switch to All Upcoming to inspect future tasks, tests, and plans.";
+      }
+    }
     dom.carouselCounter.textContent = "0 of 0";
     return;
   }
@@ -2928,68 +3432,30 @@ function renderCarousel(preserveScrollIndex = null) {
   dom.carouselEmpty.hidden = true;
 
   const frag = document.createDocumentFragment();
-  queue.forEach((task, index) => {
-    const isFixed = isFixedPersonalPlan(task);
-    const overdue = !isFixed && isTaskOverdue(task, now);
-    const dueText = isFixed ? formatDueLabel(task.due_at, now).replace(/^Due /, "Pinned ") : formatDueLabel(task.due_at, now);
-    const isPersonal = task.course.toLowerCase() === "personal";
-    const isSlice = index === 0 && focus.sliceMinutes && focus.focusTask?.id === task.id;
+  let cardIdx = 0;
 
-    const card = document.createElement("button");
-    card.type = "button";
-    card.role = "listitem";
-    card.className = `carousel-card ${task.is_starred ? "is-starred" : ""}`;
-    card.dataset.taskId = task.id;
-    card.dataset.index = String(index);
+  for (const entry of entries) {
+    if (entry.kind === "divider") {
+      const divider = document.createElement("div");
+      divider.className = `carousel-day-divider ${entry.isOverdue ? "is-overdue" : ""} ${entry.isToday ? "is-today" : ""}`.trim();
+      divider.setAttribute("aria-hidden", "true");
+      divider.innerHTML = `<span class="carousel-day-divider-pill">${escapeHtml(entry.label)}</span>`;
+      frag.appendChild(divider);
+      continue;
+    }
 
-    card.innerHTML = `
-      <div class="card-header-row">
-        <span class="course-chip ${isPersonal ? "is-personal" : ""}">${escapeHtml(task.course)}</span>
-        <div class="card-header-right">
-          ${task.is_starred ? starSvgMarkup() : ""}
-          <span class="duration-pill">${escapeHtml(formatDuration(task.duration_minutes))}</span>
-        </div>
-      </div>
-
-      <div class="card-badges-row">
-        <span class="due-label ${overdue ? "is-overdue-text" : ""}">${escapeHtml(dueText)}</span>
-        ${overdue ? '<span class="badge badge-overdue">Overdue</span>' : ""}
-        ${isFixed ? '<span class="badge badge-pinned">Pinned</span>' : ""}
-        ${!isFixed && task.all_at_once ? '<span class="badge badge-all-at-once">All-at-once</span>' : ""}
-        ${isSlice ? `<span class="badge badge-slice">Start first ${focus.sliceMinutes}m</span>` : ""}
-      </div>
-
-      <div class="carousel-card-title">${escapeHtml(task.title)}</div>
-
-      <div class="carousel-card-footer">
-        <span>${isFixed ? "Fixed Plan" : `#${index + 1} in queue`}</span>
-        <span class="tap-edit-label">Edit</span>
-      </div>
-    `;
-
-    card.addEventListener("click", () => {
-      const trackRect = dom.carouselTrack.getBoundingClientRect();
-      const trackCenter = trackRect.left + trackRect.width / 2;
-      const cardRect = card.getBoundingClientRect();
-      const cardCenter = cardRect.left + cardRect.width / 2;
-      const dist = Math.abs(cardCenter - trackCenter);
-
-      if (dist <= cardRect.width * 0.28) {
-        openTaskModal(task);
-      } else {
-        card.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
-      }
-    });
-
+    const card = createCarouselCardElement(entry.task, cardIdx, focus, now);
     frag.appendChild(card);
-  });
+    cardIdx += 1;
+  }
 
   dom.carouselTrack.appendChild(frag);
 
   requestAnimationFrame(() => {
-    if (preserveScrollIndex !== null && queue.length > 0) {
-      const safeIdx = Math.min(preserveScrollIndex, queue.length - 1);
-      const targetCard = dom.carouselTrack.children[safeIdx];
+    const cards = dom.carouselTrack.querySelectorAll(".carousel-card");
+    if (preserveScrollIndex !== null && cards.length > 0) {
+      const safeIdx = Math.min(preserveScrollIndex, cards.length - 1);
+      const targetCard = cards[safeIdx];
       if (targetCard) {
         targetCard.scrollIntoView({ behavior: "instant", inline: "center", block: "nearest" });
       }
@@ -3041,6 +3507,8 @@ function scheduleCarouselUpdate() {
 }
 
 function openCarouselView() {
+  state.carouselScope = "today";
+  syncCarouselScopeUI();
   dom.carouselView.hidden = false;
   renderCarousel(0);
 }
@@ -3050,9 +3518,12 @@ function closeCarouselView() {
 }
 
 // ============================================================================
-// 3-TAP QUICK ADD & EDIT TASK MODAL
+// 3-TAP QUICK ADD & EDIT MODAL (TASK VS. EVENT / TEST + HRS/MIN PICKER)
 // ============================================================================
+let modalMode = "task"; // "task" | "event"
+let modalEventKind = "test"; // "test" | "event"
 let modalCourse = "Personal";
+let modalAcademicCourse = "MA 26100";
 let modalDuePreset = "today";
 let modalDuration = 30;
 
@@ -3063,32 +3534,141 @@ function setActivePill(container, attrName, value) {
   });
 }
 
+function getModalDeleteLabel() {
+  if (modalMode === "event") {
+    return modalEventKind === "test" ? "Delete Test" : "Delete Plan";
+  }
+  return "Delete Task";
+}
+
 function resetDeleteButton() {
   state.deleteConfirmArmed = false;
-  dom.btnDeleteTask.textContent = "Delete Task";
+  dom.btnDeleteTask.textContent = getModalDeleteLabel();
   dom.btnDeleteTask.classList.remove("btn-danger-solid");
   dom.btnDeleteTask.classList.add("btn-danger-outline");
 }
 
-function syncTaskModalFixedPlanUI() {
-  const isPersonal = String(modalCourse || "").toLowerCase() === "personal";
-  if (!isPersonal) {
-    dom.taskFixedTimeToggle.checked = false;
-    dom.taskFixedPlanCard.hidden = true;
-    dom.taskFixedStartWrap.hidden = true;
-    dom.taskSpecificTimeRow.hidden = false;
-    dom.taskAllAtOnceCard.hidden = false;
-    return;
+function syncDurationPickerUI(totalMinutes, { preferInputs = false } = {}) {
+  const mins = Math.max(1, Math.min(720, Math.round(Number(totalMinutes) || 30)));
+  modalDuration = mins;
+  const isPreset = [15, 30, 60, 120].includes(mins);
+
+  if (isPreset && !preferInputs) {
+    setActivePill(dom.taskDurationPills, "data-duration", mins);
+    dom.taskCustomHours.value = "";
+    dom.taskCustomMinutes.value = "";
+  } else {
+    setActivePill(dom.taskDurationPills, "data-duration", isPreset ? mins : "");
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    dom.taskCustomHours.value = h > 0 ? String(h) : "";
+    dom.taskCustomMinutes.value = m > 0 ? String(m) : "";
+  }
+}
+
+function computeCustomHoursMinutesTotal() {
+  const rawH = dom.taskCustomHours.value.trim();
+  const rawM = dom.taskCustomMinutes.value.trim();
+  if (rawH === "" && rawM === "") return null;
+
+  const parsedH = rawH === "" ? 0 : parseInt(rawH, 10);
+  const parsedM = rawM === "" ? 0 : parseInt(rawM, 10);
+  if (!Number.isFinite(parsedH) || !Number.isFinite(parsedM) || parsedH < 0 || parsedM < 0) {
+    return 0;
+  }
+  const clampedH = Math.min(12, parsedH);
+  const clampedM = Math.min(59, parsedM);
+  return clampedH * 60 + clampedM;
+}
+
+function syncTaskModalModeUI() {
+  const isEventMode = modalMode === "event";
+  const isTest = isEventMode && modalEventKind === "test";
+  const isPersonalEvent = isEventMode && modalEventKind === "event";
+
+  // Top segmented mode toggle
+  dom.modalModeToggle.querySelectorAll("[data-modal-mode]").forEach((btn) => {
+    const active = btn.dataset.modalMode === modalMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+
+  // Event / Test sub-chooser
+  dom.eventTypeGroup.hidden = !isEventMode;
+  dom.eventTypePills.querySelectorAll("[data-event-kind]").forEach((btn) => {
+    const active = btn.dataset.eventKind === modalEventKind;
+    btn.classList.toggle("is-active", active);
+  });
+
+  // Course pills visibility
+  const personalPill = dom.taskCoursePills.querySelector('[data-course="Personal"]');
+  if (personalPill) {
+    personalPill.hidden = isTest;
   }
 
-  dom.taskFixedPlanCard.hidden = false;
-  const isPinned = dom.taskFixedTimeToggle.checked;
-  dom.taskFixedStartWrap.hidden = !isPinned;
-  dom.taskSpecificTimeRow.hidden = isPinned;
-  dom.taskAllAtOnceCard.hidden = isPinned;
+  if (isPersonalEvent) {
+    dom.taskCourseGroup.hidden = true;
+    modalCourse = "Personal";
+  } else if (isTest) {
+    dom.taskCourseGroup.hidden = false;
+    if (String(modalCourse || "").toLowerCase() === "personal") {
+      modalCourse = modalAcademicCourse || "MA 26100";
+    }
+    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
+  } else {
+    dom.taskCourseGroup.hidden = false;
+    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
+  }
 
-  if (isPinned && !dom.taskFixedStartTime.value) {
-    dom.taskFixedStartTime.value = getNextRoundedHalfHourHHMM(new Date());
+  // Labels & task-only vs. event-only rows
+  if (isTest) {
+    dom.taskTitleLabel.textContent = "Test / Exam Name";
+    dom.taskTitleInput.placeholder = "e.g., Midterm 2, Lab Practical";
+    dom.taskDateLabel.textContent = "Exam Date";
+    dom.taskDurationLabel.textContent = "Duration";
+  } else if (isPersonalEvent) {
+    dom.taskTitleLabel.textContent = "Plan Title";
+    dom.taskTitleInput.placeholder = "e.g., Pickleball, Dinner with Alex";
+    dom.taskDateLabel.textContent = "Date";
+    dom.taskDurationLabel.textContent = "Duration";
+  } else {
+    dom.taskTitleLabel.textContent = "Task Title";
+    dom.taskTitleInput.placeholder = "What needs your focus?";
+    dom.taskDateLabel.textContent = "Due Date";
+    dom.taskDurationLabel.textContent = "Time Estimate";
+  }
+
+  dom.eventStartTimeRow.hidden = !isEventMode;
+  dom.taskSpecificTimeRow.hidden = isEventMode;
+  dom.taskAllAtOnceCard.hidden = isEventMode;
+
+  if (isEventMode && !dom.eventStartTime.value) {
+    dom.eventStartTime.value = getNextRoundedHalfHourHHMM(new Date());
+  }
+
+  // Modal header & buttons
+  if (state.editingTaskId) {
+    dom.taskModalTitle.textContent = isTest
+      ? "Edit Test / Exam"
+      : isPersonalEvent
+        ? "Edit Personal Plan"
+        : "Edit Task";
+    dom.btnTaskSave.textContent = "Save Changes";
+  } else {
+    dom.taskModalTitle.textContent = isTest
+      ? "New Test / Exam"
+      : isPersonalEvent
+        ? "New Personal Plan"
+        : "New Task";
+    dom.btnTaskSave.textContent = isTest
+      ? "Add Test"
+      : isPersonalEvent
+        ? "Add Plan"
+        : "Add Task";
+  }
+
+  if (!state.deleteConfirmArmed) {
+    dom.btnDeleteTask.textContent = getModalDeleteLabel();
   }
 }
 
@@ -3098,17 +3678,23 @@ function openTaskModal(taskToEdit = null) {
   const tomorrowKey = toLocalDateKey(addLocalDays(now, 1));
 
   dom.taskFormError.hidden = true;
-  resetDeleteButton();
 
   if (taskToEdit) {
     state.editingTaskId = taskToEdit.id;
-    dom.taskModalTitle.textContent = isFixedPersonalPlan(taskToEdit) ? "Edit Personal Plan" : "Edit Task";
-    dom.btnTaskSave.textContent = "Save Changes";
     dom.btnDeleteTask.hidden = false;
 
+    const isTest = isTestItem(taskToEdit);
+    const isPersonalEvent = isPersonalEventItem(taskToEdit);
+    const isScheduled = isTest || isPersonalEvent;
+
+    modalMode = isScheduled ? "event" : "task";
+    modalEventKind = isTest ? "test" : "event";
+
     dom.taskTitleInput.value = taskToEdit.title;
-    modalCourse = taskToEdit.course || "Personal";
-    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
+    modalCourse = isPersonalEvent ? "Personal" : (taskToEdit.course || "Personal");
+    if (modalCourse.toLowerCase() !== "personal") {
+      modalAcademicCourse = modalCourse;
+    }
 
     const dueDate = new Date(taskToEdit.due_at);
     const dueKey = toLocalDateKey(dueDate);
@@ -3126,53 +3712,46 @@ function openTaskModal(taskToEdit = null) {
     setActivePill(dom.taskDuePills, "data-due-preset", modalDuePreset);
 
     const hhmm = `${pad2(dueDate.getHours())}:${pad2(dueDate.getMinutes())}`;
-    const isFixed = isFixedPersonalPlan(taskToEdit);
-    dom.taskFixedTimeToggle.checked = isFixed;
-    dom.taskFixedStartTime.value = isFixed ? hhmm : getNextRoundedHalfHourHHMM(now);
+    dom.eventStartTime.value = isScheduled ? hhmm : getNextRoundedHalfHourHHMM(now);
 
     const isDefaultEndOfDay = dueDate.getHours() === 23 && dueDate.getMinutes() === 59;
-    dom.taskSpecificTimeToggle.checked = !isFixed && !isDefaultEndOfDay;
-    dom.taskTimeInput.hidden = isFixed || isDefaultEndOfDay;
-    dom.taskTimeInput.value = isFixed ? "23:59" : hhmm;
+    dom.taskSpecificTimeToggle.checked = !isScheduled && !isDefaultEndOfDay;
+    dom.taskTimeInput.hidden = isScheduled || isDefaultEndOfDay;
+    dom.taskTimeInput.value = isScheduled ? "23:59" : hhmm;
 
-    modalDuration = taskToEdit.duration_minutes;
-    const isPresetDuration = [15, 30, 60, 120].includes(modalDuration);
-    setActivePill(dom.taskDurationPills, "data-duration", isPresetDuration ? modalDuration : "");
-    dom.taskCustomDuration.value = isPresetDuration ? "" : String(modalDuration);
+    syncDurationPickerUI(taskToEdit.duration_minutes);
 
     dom.taskAllAtOnce.checked = Boolean(taskToEdit.all_at_once);
     dom.taskIsStarred.checked = Boolean(taskToEdit.is_starred);
   } else {
     state.editingTaskId = null;
-    dom.taskModalTitle.textContent = "New Task";
-    dom.btnTaskSave.textContent = "Add Task";
     dom.btnDeleteTask.hidden = true;
+
+    modalMode = "task";
+    modalEventKind = "test";
 
     dom.taskTitleInput.value = "";
     modalCourse = "Personal";
-    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
 
     modalDuePreset = "today";
     setActivePill(dom.taskDuePills, "data-due-preset", "today");
     dom.taskDatePickerWrap.hidden = true;
     dom.taskDateInput.value = todayKey;
 
-    dom.taskFixedTimeToggle.checked = false;
-    dom.taskFixedStartTime.value = getNextRoundedHalfHourHHMM(now);
+    dom.eventStartTime.value = getNextRoundedHalfHourHHMM(now);
 
     dom.taskSpecificTimeToggle.checked = false;
     dom.taskTimeInput.hidden = true;
     dom.taskTimeInput.value = "23:59";
 
-    modalDuration = 30;
-    setActivePill(dom.taskDurationPills, "data-duration", 30);
-    dom.taskCustomDuration.value = "";
+    syncDurationPickerUI(30);
 
     dom.taskAllAtOnce.checked = false;
     dom.taskIsStarred.checked = false;
   }
 
-  syncTaskModalFixedPlanUI();
+  resetDeleteButton();
+  syncTaskModalModeUI();
   dom.taskModal.hidden = false;
   requestAnimationFrame(() => {
     dom.taskTitleInput.focus();
@@ -3584,6 +4163,8 @@ async function initAuthAndSync() {
       state.pillars = [];
       state.userSettings = null;
       state.lastPlannedEventsSig = null;
+      state.pullForwardTomorrow = false;
+      state.chillConfirmedDateKey = null;
       state.undoStack = [];
       state.redoStack = [];
       clearAllCache();
@@ -3663,6 +4244,13 @@ function bindEvents() {
   dom.btnFabGcalSync.addEventListener("click", () => handleManualGcalPush(dom.btnFabGcalSync));
   dom.btnPlanGcalSync.addEventListener("click", () => handleManualGcalPush(dom.btnPlanGcalSync));
 
+  // Focus Tab: Stop Pull Forward pill
+  dom.pullForwardPill?.addEventListener("click", () => {
+    state.pullForwardTomorrow = false;
+    recomputePlanAndRender({ animateEnter: true, scheduleSync: true });
+    showToast("Back to today's tasks only");
+  });
+
   // Bottom 2-Tab Navigation
   dom.tabBtnFocus.addEventListener("click", () => setActiveTab("focus"));
   dom.tabBtnPlan.addEventListener("click", () => setActiveTab("plan"));
@@ -3736,7 +4324,7 @@ function bindEvents() {
     }
   });
   dom.btnPlanNext.addEventListener("click", () => {
-    if (state.planDayOffset < 6) {
+    if (state.planDayOffset < 30) {
       state.planDayOffset += 1;
       state.highlightOverflow = false;
       renderDayPlan();
@@ -3751,6 +4339,14 @@ function bindEvents() {
   // Carousel Overlay
   dom.btnCarouselClose.addEventListener("click", closeCarouselView);
   dom.btnCarouselAdd.addEventListener("click", () => openTaskModal(null));
+  dom.carouselScopeToggle?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-carousel-scope]");
+    if (!btn) return;
+    const nextScope = btn.dataset.carouselScope === "all" ? "all" : "today";
+    if (state.carouselScope === nextScope) return;
+    state.carouselScope = nextScope;
+    renderCarousel(0);
+  });
   dom.carouselTrack.addEventListener("scroll", scheduleCarouselUpdate, { passive: true });
   window.addEventListener("resize", () => {
     if (!dom.carouselView.hidden) scheduleCarouselUpdate();
@@ -3900,6 +4496,8 @@ function bindEvents() {
       state.pillars = [];
       state.userSettings = null;
       state.lastPlannedEventsSig = null;
+      state.pullForwardTomorrow = false;
+      state.chillConfirmedDateKey = null;
       state.undoStack = [];
       state.redoStack = [];
       clearAllCache();
@@ -4013,25 +4611,41 @@ function bindEvents() {
     }
   });
 
-  // Task Modal Interactions
+  // Task / Event Modal Interactions
   dom.btnTaskModalClose.addEventListener("click", closeTaskModal);
   dom.taskModal.addEventListener("click", (e) => {
     if (e.target === dom.taskModal) closeTaskModal();
+  });
+
+  dom.modalModeToggle.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-modal-mode]");
+    if (!btn) return;
+    const nextMode = btn.dataset.modalMode === "event" ? "event" : "task";
+    if (modalMode === nextMode) return;
+    modalMode = nextMode;
+    if (modalMode === "event" && modalDuration === 30 && !state.editingTaskId) {
+      syncDurationPickerUI(60);
+    }
+    syncTaskModalModeUI();
+  });
+
+  dom.eventTypePills.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-event-kind]");
+    if (!btn) return;
+    const nextKind = btn.dataset.eventKind === "event" ? "event" : "test";
+    if (modalEventKind === nextKind) return;
+    modalEventKind = nextKind;
+    syncTaskModalModeUI();
   });
 
   dom.taskCoursePills.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-course]");
     if (!btn) return;
     modalCourse = btn.dataset.course;
-    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
-    syncTaskModalFixedPlanUI();
-  });
-
-  dom.taskFixedTimeToggle.addEventListener("change", () => {
-    if (dom.taskFixedTimeToggle.checked && !dom.taskFixedStartTime.value) {
-      dom.taskFixedStartTime.value = getNextRoundedHalfHourHHMM(new Date());
+    if (modalCourse.toLowerCase() !== "personal") {
+      modalAcademicCourse = modalCourse;
     }
-    syncTaskModalFixedPlanUI();
+    setActivePill(dom.taskCoursePills, "data-course", modalCourse);
   });
 
   dom.taskDuePills.addEventListener("click", (e) => {
@@ -4055,18 +4669,24 @@ function bindEvents() {
   dom.taskDurationPills.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-duration]");
     if (!btn) return;
-    modalDuration = Number(btn.dataset.duration);
-    setActivePill(dom.taskDurationPills, "data-duration", modalDuration);
-    dom.taskCustomDuration.value = "";
+    syncDurationPickerUI(Number(btn.dataset.duration));
   });
 
-  dom.taskCustomDuration.addEventListener("input", () => {
-    const val = parseInt(dom.taskCustomDuration.value, 10);
-    if (Number.isFinite(val) && val > 0) {
-      modalDuration = val;
-      setActivePill(dom.taskDurationPills, "data-duration", [15, 30, 60, 120].includes(val) ? val : "");
+  const handleCustomDurationInput = () => {
+    const customTotal = computeCustomHoursMinutesTotal();
+    if (customTotal === null) {
+      setActivePill(dom.taskDurationPills, "data-duration", [15, 30, 60, 120].includes(modalDuration) ? modalDuration : "");
+      return;
     }
-  });
+    if (customTotal > 0) {
+      modalDuration = Math.min(720, customTotal);
+      setActivePill(dom.taskDurationPills, "data-duration", [15, 30, 60, 120].includes(modalDuration) ? modalDuration : "");
+    } else {
+      setActivePill(dom.taskDurationPills, "data-duration", "");
+    }
+  };
+  dom.taskCustomHours.addEventListener("input", handleCustomDurationInput);
+  dom.taskCustomMinutes.addEventListener("input", handleCustomDurationInput);
 
   dom.btnDeleteTask.addEventListener("click", async () => {
     if (!state.editingTaskId) return;
@@ -4078,9 +4698,15 @@ function bindEvents() {
       return;
     }
     const idToDelete = state.editingTaskId;
+    const deletedLabel =
+      modalMode === "event"
+        ? modalEventKind === "test"
+          ? "Test deleted"
+          : "Plan deleted"
+        : "Task deleted";
     closeTaskModal();
     await deleteTask(idToDelete);
-    showToast("Task deleted");
+    showToast(deletedLabel);
   });
 
   dom.taskForm.addEventListener("submit", async (e) => {
@@ -4089,7 +4715,12 @@ function bindEvents() {
 
     const title = dom.taskTitleInput.value.trim();
     if (!title) {
-      dom.taskFormError.textContent = "Please enter a task title.";
+      dom.taskFormError.textContent =
+        modalMode === "event"
+          ? modalEventKind === "test"
+            ? "Please enter a test or exam name."
+            : "Please enter a plan title."
+          : "Please enter a task title.";
       dom.taskFormError.hidden = false;
       dom.taskTitleInput.focus();
       return;
@@ -4104,36 +4735,47 @@ function bindEvents() {
     } else {
       dateKey = dom.taskDateInput.value;
       if (!dateKey) {
-        dom.taskFormError.textContent = "Please choose a due date.";
+        dom.taskFormError.textContent = "Please choose a date.";
         dom.taskFormError.hidden = false;
         return;
       }
     }
 
-    const customVal = parseInt(dom.taskCustomDuration.value, 10);
-    const durationMinutes = Number.isFinite(customVal) && customVal > 0 ? customVal : modalDuration;
+    const customTotal = computeCustomHoursMinutesTotal();
+    const durationMinutes = customTotal !== null ? customTotal : modalDuration;
     if (!Number.isFinite(durationMinutes) || durationMinutes < 1) {
-      dom.taskFormError.textContent = "Please enter a valid time estimate.";
+      dom.taskFormError.textContent = "Please enter a duration of at least 1 minute.";
       dom.taskFormError.hidden = false;
       return;
     }
 
-    const isFixedTime = String(modalCourse || "").toLowerCase() === "personal" && dom.taskFixedTimeToggle.checked;
-    if (isFixedTime && !dom.taskFixedStartTime.value) {
-      dom.taskFormError.textContent = "Please choose a start time for your fixed plan.";
+    const isEventMode = modalMode === "event";
+    const itemType = isEventMode ? (modalEventKind === "test" ? "test" : "event") : "task";
+    const isFixedTime = isEventMode;
+
+    if (isEventMode && !dom.eventStartTime.value) {
+      dom.taskFormError.textContent = "Please choose a start time.";
       dom.taskFormError.hidden = false;
       return;
     }
+
+    const course =
+      itemType === "event"
+        ? "Personal"
+        : itemType === "test" && String(modalCourse || "").toLowerCase() === "personal"
+          ? modalAcademicCourse || "MA 26100"
+          : modalCourse;
 
     const payload = {
       title,
-      course: modalCourse,
-      due_at: isFixedTime
-        ? buildDueIsoFromInputs(dateKey, true, dom.taskFixedStartTime.value)
+      course,
+      due_at: isEventMode
+        ? buildDueIsoFromInputs(dateKey, true, dom.eventStartTime.value)
         : buildDueIsoFromInputs(dateKey, dom.taskSpecificTimeToggle.checked, dom.taskTimeInput.value),
       duration_minutes: Math.min(720, Math.max(1, Math.round(durationMinutes))),
-      all_at_once: isFixedTime ? false : dom.taskAllAtOnce.checked,
+      all_at_once: isEventMode ? false : dom.taskAllAtOnce.checked,
       is_starred: dom.taskIsStarred.checked,
+      item_type: itemType,
       is_fixed_time: isFixedTime
     };
 

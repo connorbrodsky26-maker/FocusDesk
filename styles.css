@@ -45,6 +45,9 @@
   --sage-accent: #3D6E55;
   --personal-accent: #4F7A65;
   --personal-bg: #EEF6F1;
+  --test-bg: #FCEFF0;
+  --test-border: #E8BDC2;
+  --test-accent: #B5434E;
   --sleep-bg: #2B324D;
   --sleep-text: #FBF9F5;
   --sleep-muted: rgba(251, 249, 245, 0.72);
@@ -593,6 +596,45 @@ html[data-boot="app"] #auth-view {
   height: 42px;
   padding: 0 15px;
   font-size: 0.88rem;
+}
+
+/* Pull-Forward Quiet Banner Pill above Focus Card */
+.pull-forward-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  border: 1px solid rgba(93, 113, 191, 0.25);
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.pull-forward-pill strong {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #FFFFFF;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.state-actions-stack {
+  width: 100%;
+  max-width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 8px;
+}
+
+.state-actions-stack .btn {
+  min-height: 46px;
+  border-radius: 14px;
+  font-size: 0.92rem;
 }
 
 .focus-card-slot {
@@ -1481,6 +1523,25 @@ html[data-boot="app"] #auth-view {
   color: var(--personal-accent);
 }
 
+/* 5B. Test / Exam (Crimson / Rose Accent) */
+.plan-card-test {
+  background: var(--test-bg);
+  border-color: var(--test-border);
+  border-left: 4px solid var(--test-accent);
+  cursor: pointer;
+}
+.plan-card-test .plan-card-time,
+.plan-card-test .plan-card-title {
+  color: var(--test-accent);
+}
+.plan-card-test .plan-card-meta {
+  color: #873942;
+}
+.plan-card-test .plan-tag {
+  background: rgba(181, 67, 78, 0.14);
+  color: var(--test-accent);
+}
+
 /* Starred task subtle gold border accent on Day Plan */
 .plan-card.is-starred-plan {
   border-color: var(--gold-border);
@@ -1639,6 +1700,109 @@ html[data-boot="app"] #auth-view {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.carousel-overlay-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding-bottom: 8px;
+}
+
+.overlay-header-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.carousel-scope-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.carousel-scope-btn {
+  height: 34px;
+  border-radius: var(--radius-pill);
+  font-size: 0.83rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.carousel-scope-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  box-shadow: 0 2px 6px rgba(22, 21, 19, 0.08);
+}
+
+/* Vertical Non-Snapping Day-of-Month Divider inside Carousel Track */
+.carousel-day-divider {
+  flex: 0 0 68px;
+  width: 68px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  user-select: none;
+  pointer-events: none;
+}
+
+.carousel-day-divider::before {
+  content: "";
+  position: absolute;
+  top: 24px;
+  bottom: 24px;
+  left: 50%;
+  width: 1px;
+  background: var(--border-strong);
+  transform: translateX(-50%);
+}
+
+.carousel-day-divider-pill {
+  position: relative;
+  z-index: 1;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  font-weight: 800;
+  line-height: 1.25;
+  text-align: center;
+  box-shadow: 0 2px 8px -4px rgba(22, 21, 19, 0.12);
+  white-space: normal;
+  max-width: 64px;
+}
+
+.carousel-day-divider.is-overdue .carousel-day-divider-pill {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.carousel-card.is-test-card {
+  border-color: var(--test-border);
+  border-top: 4px solid var(--test-accent);
+  background: linear-gradient(180deg, #FFF8F8 0%, #FFFFFF 36%);
+}
+
+.carousel-card.is-personal-event-card {
+  border-color: var(--sage-border);
+  border-top: 4px solid var(--personal-accent);
+}
+
+.badge-test {
+  background: rgba(181, 67, 78, 0.13);
+  color: var(--test-accent);
+  border: 1px solid rgba(181, 67, 78, 0.25);
 }
 
 /* ============================================================================
@@ -2400,6 +2564,93 @@ html[data-boot="app"] #auth-view {
 
 .conditional-input {
   margin-top: 2px;
+}
+
+/* Task vs Event / Test Top Segmented Toggle & Type Chooser */
+.modal-mode-seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.modal-mode-btn {
+  height: 38px;
+  border-radius: 10px;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.modal-mode-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--accent);
+  box-shadow: 0 2px 8px -2px rgba(22, 21, 19, 0.12);
+}
+
+.event-type-pills {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.event-type-btn {
+  height: 42px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+  font-weight: 700;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.event-type-btn.is-test.is-active {
+  background: var(--test-bg);
+  border-color: var(--test-accent);
+  color: var(--test-accent);
+}
+
+.event-type-btn.is-personal.is-active {
+  background: var(--personal-bg);
+  border-color: var(--personal-accent);
+  color: var(--personal-accent);
+}
+
+.event-start-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 6px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.event-start-row label {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.custom-hm-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-hm-pair .custom-min-wrap {
+  width: 78px;
+}
+
+.custom-hm-pair .custom-min-wrap input {
+  padding-right: 32px !important;
 }
 
 .fixed-plan-card {
