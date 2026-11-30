@@ -567,6 +567,10 @@ function getNextRoundedHalfHourHHMM(now = new Date()) {
   return `${pad2(Math.floor(clamped / 60))}:${pad2(clamped % 60)}`;
 }
 
+function isEngr131(str) {
+  return /engr\s*131/i.test(String(str || ""));
+}
+
 function isTestItem(task) {
   return Boolean(task && task.item_type === "test");
 }
@@ -1305,9 +1309,29 @@ function getActiveClassesForDate(dayDate, pillars = state.pillars, settings = ge
 function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
   const todayKey = toLocalDateKey(now);
   const nowExactMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
+  const todayClasses = getActiveClassesForDate(now, pillars, getSettings());
+
+  // 1. Check if current wall-clock time is INSIDE an ENGR 131 class -> ENGR 131 classwork window!
+  for (const pillar of todayClasses) {
+    if (!isEngr131(pillar.name)) continue;
+    const startMin = parseHHMM(pillar.start_time);
+    const endMin = parseHHMM(pillar.end_time);
+    if (nowExactMin >= startMin && nowExactMin < endMin) {
+      const remainingClassMin = Math.max(1, Math.ceil(endMin - nowExactMin));
+      return {
+        isGap: true,
+        isInEngrClass: true,
+        availableMinutes: remainingClassMin,
+        pillar,
+        kind: "engr_class",
+        walkOutMin: endMin,
+        gapKey: `${todayKey}_engr_class_${pillar.id}_${pillar.start_time}`
+      };
+    }
+  }
 
   const upcoming = [];
-  for (const pillar of getActiveClassesForDate(now, pillars, getSettings())) {
+  for (const pillar of todayClasses) {
     const startMin = parseHHMM(pillar.start_time);
     const buffer = Number.isFinite(pillar.walk_buffer_minutes) ? pillar.walk_buffer_minutes : 15;
     const walkOutMin = startMin - buffer;
@@ -1345,6 +1369,7 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
     if (availableMinutes > 0 && availableMinutes <= 120) {
       return {
         isGap: true,
+        isInEngrClass: false,
         availableMinutes,
         pillar: next.pillar,
         kind: next.kind,
@@ -1354,7 +1379,7 @@ function getActiveGapContext(pillars, now = new Date(), tasks = state.tasks) {
     }
   }
 
-  return { isGap: false, availableMinutes: null, pillar: null, kind: null, gapKey: null };
+  return { isGap: false, isInEngrClass: false, availableMinutes: null, pillar: null, kind: null, gapKey: null };
 }
 
 function getBucketKey(task, now = new Date()) {
@@ -1425,17 +1450,35 @@ function buildOrderedQueue(tasks, now = new Date(), { alternate = true } = {}) {
   return result;
 }
 
-function getPullForwardTargetKey(studyTasks, now = new Date()) {
+function getPullForwardTargetKey(studyTasks, now = new Date(), excludeIds = null) {
   const todayKey = toLocalDateKey(now);
   const tomorrowKey = toLocalDateKey(addLocalDays(now, 1));
   const futureKeys = studyTasks
-    .filter((t) => !isTaskOverdue(t, now))
+    .filter((t) => !isTaskOverdue(t, now) && (!excludeIds || !excludeIds.has(t.id)))
     .map((t) => toLocalDateKey(new Date(t.due_at)))
     .filter((k) => k > todayKey)
     .sort();
   if (futureKeys.length === 0) return null;
   if (futureKeys.includes(tomorrowKey)) return tomorrowKey;
   return futureKeys[0];
+}
+
+function getTodayPlannedStudyInfo(now = new Date()) {
+  const todayKey = toLocalDateKey(now);
+  let plan = state.latestSevenDayPlan;
+  if (!plan || plan.todayKey !== todayKey || !plan.days || !plan.days[0]) {
+    plan = computeSevenDayPlan(now);
+  }
+  const todayPlan = plan.days[0];
+  const plannedTodayTaskIds = new Set();
+  const inClassTodayTaskIds = new Set();
+  for (const block of todayPlan?.blocks || []) {
+    if (block.eventType === "study" && block.taskId) {
+      plannedTodayTaskIds.add(block.taskId);
+      if (block.isInClass) inClassTodayTaskIds.add(block.taskId);
+    }
+  }
+  return { todayPlan, plannedTodayTaskIds, inClassTodayTaskIds };
 }
 
 function computeFocusState(now = new Date()) {
@@ -1448,41 +1491,97 @@ function computeFocusState(now = new Date()) {
     .filter((t) => isScheduledEventOrTest(t))
     .sort(compareByDueAndCreated);
 
-  const todayStudyTasks = studyTasks.filter(
+  const { plannedTodayTaskIds } = getTodayPlannedStudyInfo(now);
+
+  const todayDueStudyTasks = studyTasks.filter(
     (t) => isTaskOverdue(t, now) || toLocalDateKey(new Date(t.due_at)) <= todayKey
   );
-  const futureStudyTasks = studyTasks.filter(
-    (t) => !isTaskOverdue(t, now) && toLocalDateKey(new Date(t.due_at)) > todayKey
+  const todayDueIds = new Set(todayDueStudyTasks.map((t) => t.id));
+
+  // Upcoming tasks proactively scheduled onto Today by multi-day balancing or ENGR 131 in-class work
+  const earlyPlannedTodayTasks = studyTasks.filter(
+    (t) => !todayDueIds.has(t.id) && plannedTodayTaskIds.has(t.id)
   );
+  const earlyPlannedIds = new Set(earlyPlannedTodayTasks.map((t) => t.id));
+
+  // Today's full desk = Overdue + Due Today + Early-scheduled onto Today
+  const todayDeskTasks = [...todayDueStudyTasks, ...earlyPlannedTodayTasks];
+  const todayDeskIds = new Set(todayDeskTasks.map((t) => t.id));
+
+  const remainingFutureStudyTasks = studyTasks.filter((t) => !todayDeskIds.has(t.id));
   const todayScheduledItems = scheduledItems.filter(
     (t) => toLocalDateKey(new Date(t.due_at)) === todayKey
   );
 
-  const pullForwardTargetKey = getPullForwardTargetKey(studyTasks, now);
+  const pullForwardTargetKey = getPullForwardTargetKey(studyTasks, now, todayDeskIds);
   const pulledTasks =
     state.pullForwardTomorrow && pullForwardTargetKey
-      ? futureStudyTasks.filter((t) => toLocalDateKey(new Date(t.due_at)) === pullForwardTargetKey)
+      ? remainingFutureStudyTasks.filter((t) => toLocalDateKey(new Date(t.due_at)) === pullForwardTargetKey)
       : [];
 
-  // Default Focus queue strictly shows Overdue + Today tasks unless user opts into Pull Forward
   const focusEligibleTasks = state.pullForwardTomorrow
-    ? [...todayStudyTasks, ...pulledTasks]
-    : todayStudyTasks;
+    ? [...todayDeskTasks, ...pulledTasks]
+    : todayDeskTasks;
 
   const gap = getActiveGapContext(state.pillars, now, allActiveTasks);
   const openQueue = buildOrderedQueue(focusEligibleTasks, now, { alternate: true });
-  const todayStudyQueue = buildOrderedQueue(todayStudyTasks, now, { alternate: true });
+  const todayStudyQueue = buildOrderedQueue(todayDeskTasks, now, { alternate: true });
 
-  const todayTaskCount = todayStudyTasks.length;
-  const hasFutureTasks = futureStudyTasks.length > 0;
+  const todayTaskCount = todayDeskTasks.length;
+  const hasFutureTasks = remainingFutureStudyTasks.length > 0;
   const pullForwardActive = Boolean(state.pullForwardTomorrow);
 
   const buildTodayCarousel = (firstTask = null) => {
-    const baseStudy = firstTask
+    const baseStudy = firstTask && todayDeskIds.has(firstTask.id)
       ? [firstTask, ...todayStudyQueue.filter((t) => t.id !== firstTask.id)]
       : todayStudyQueue;
     return [...baseStudy, ...todayScheduledItems];
   };
+
+  // Special Case: Currently INSIDE an ENGR 131 class -> surface highest-priority ENGR 131 task!
+  if (gap.isInEngrClass) {
+    const engrTasks = studyTasks.filter((t) => isEngr131(t.course));
+    const engrQueue = buildOrderedQueue(engrTasks, now, { alternate: false });
+    const fittingEngr = engrQueue.find((t) => t.duration_minutes <= gap.availableMinutes);
+    if (fittingEngr) {
+      const todayCarouselItems = buildTodayCarousel(fittingEngr);
+      return {
+        mode: "task",
+        gap,
+        focusTask: fittingEngr,
+        sliceMinutes: null,
+        inEngrClass: true,
+        earlyPlannedIds,
+        carouselQueue: todayCarouselItems,
+        todayCarouselItems,
+        activeCount: todayTaskCount,
+        todayTaskCount,
+        hasFutureTasks,
+        pullForwardActive,
+        pullForwardTargetKey
+      };
+    }
+
+    const sliceableEngr = engrQueue.find((t) => !t.all_at_once);
+    if (sliceableEngr) {
+      const todayCarouselItems = buildTodayCarousel(sliceableEngr);
+      return {
+        mode: "task",
+        gap,
+        focusTask: sliceableEngr,
+        sliceMinutes: gap.availableMinutes,
+        inEngrClass: true,
+        earlyPlannedIds,
+        carouselQueue: todayCarouselItems,
+        todayCarouselItems,
+        activeCount: todayTaskCount,
+        todayTaskCount,
+        hasFutureTasks,
+        pullForwardActive,
+        pullForwardTargetKey
+      };
+    }
+  }
 
   if (focusEligibleTasks.length === 0) {
     if (hasFutureTasks) {
@@ -1492,6 +1591,8 @@ function computeFocusState(now = new Date()) {
         gap,
         focusTask: null,
         sliceMinutes: null,
+        inEngrClass: false,
+        earlyPlannedIds,
         carouselQueue: buildTodayCarousel(),
         todayCarouselItems: buildTodayCarousel(),
         activeCount: todayTaskCount,
@@ -1507,6 +1608,8 @@ function computeFocusState(now = new Date()) {
       gap,
       focusTask: null,
       sliceMinutes: null,
+      inEngrClass: false,
+      earlyPlannedIds,
       carouselQueue: buildTodayCarousel(),
       todayCarouselItems: buildTodayCarousel(),
       activeCount: todayTaskCount,
@@ -1519,19 +1622,19 @@ function computeFocusState(now = new Date()) {
 
   const bypassBreak = gap.isGap && state.bypassBreakGapKey === gap.gapKey;
 
-  if (gap.isGap && !bypassBreak) {
+  if (gap.isGap && !gap.isInEngrClass && !bypassBreak) {
     const gapQueue = buildOrderedQueue(focusEligibleTasks, now, { alternate: false });
 
     const fitting = gapQueue.find((t) => t.duration_minutes <= gap.availableMinutes);
     if (fitting) {
-      const todayCarouselItems = buildTodayCarousel(
-        todayStudyTasks.some((t) => t.id === fitting.id) ? fitting : null
-      );
+      const todayCarouselItems = buildTodayCarousel(fitting);
       return {
         mode: "task",
         gap,
         focusTask: fitting,
         sliceMinutes: null,
+        inEngrClass: false,
+        earlyPlannedIds,
         carouselQueue: todayCarouselItems,
         todayCarouselItems,
         activeCount: todayTaskCount,
@@ -1544,14 +1647,14 @@ function computeFocusState(now = new Date()) {
 
     const sliceable = gapQueue.find((t) => !t.all_at_once);
     if (sliceable) {
-      const todayCarouselItems = buildTodayCarousel(
-        todayStudyTasks.some((t) => t.id === sliceable.id) ? sliceable : null
-      );
+      const todayCarouselItems = buildTodayCarousel(sliceable);
       return {
         mode: "task",
         gap,
         focusTask: sliceable,
         sliceMinutes: gap.availableMinutes,
+        inEngrClass: false,
+        earlyPlannedIds,
         carouselQueue: todayCarouselItems,
         todayCarouselItems,
         activeCount: todayTaskCount,
@@ -1567,6 +1670,8 @@ function computeFocusState(now = new Date()) {
       gap,
       focusTask: null,
       sliceMinutes: null,
+      inEngrClass: false,
+      earlyPlannedIds,
       carouselQueue: buildTodayCarousel(),
       todayCarouselItems: buildTodayCarousel(),
       activeCount: todayTaskCount,
@@ -1578,15 +1683,15 @@ function computeFocusState(now = new Date()) {
   }
 
   const topTask = openQueue[0];
-  const todayCarouselItems = buildTodayCarousel(
-    todayStudyTasks.some((t) => t.id === topTask?.id) ? topTask : null
-  );
+  const todayCarouselItems = buildTodayCarousel(topTask);
 
   return {
     mode: "task",
     gap,
     focusTask: topTask,
     sliceMinutes: null,
+    inEngrClass: false,
+    earlyPlannedIds,
     carouselQueue: todayCarouselItems,
     todayCarouselItems,
     activeCount: todayTaskCount,
@@ -1601,7 +1706,9 @@ function computeFocusState(now = new Date()) {
 // V2 DYNAMIC WAKE-UP, SHOWERS, SLEEP, MEALS, RUNS & 7-DAY AUTO-PLANNER
 // ============================================================================
 function computeDynamicWakeInfo(dayDate, pillars, settings) {
-  const latestWakeMin = parseHHMM(settings.no_class_wake_time || "08:30");
+  const parsedLatest = parseHHMM(settings.no_class_wake_time || "08:30");
+  // Guard against malformed or 00:00 wake strings that would corrupt bedtime math
+  const latestWakeMin = parsedLatest >= 240 && parsedLatest <= 780 ? parsedLatest : 510;
   const dayClasses = getActiveClassesForDate(dayDate, pillars, settings);
 
   if (dayClasses.length === 0) {
@@ -1628,7 +1735,7 @@ function computeDynamicWakeInfo(dayDate, pillars, settings) {
 
   // First class > 07:45: wake 60m before class start, capped at latestWakeMin (e.g., 4:30 PM class still wakes at 8:30 AM)
   return {
-    wakeMin: Math.min(latestWakeMin, Math.max(0, firstStartMin - 60)),
+    wakeMin: Math.min(latestWakeMin, Math.max(240, firstStartMin - 60)),
     needsPostClassShower: false,
     firstClass,
     dayClasses
@@ -1844,6 +1951,21 @@ function findRunSlot(effectiveStart, preferredStudyEndMin, busyIntervals) {
   return bestStart !== null ? { start: bestStart, end: bestStart + RUN_TOTAL } : null;
 }
 
+function estimateUsableStudyMinutes(gaps) {
+  let total = 0;
+  let maxGap = 0;
+  for (const [gs, ge] of gaps) {
+    const aligned = Math.ceil(gs / 5) * 5;
+    const len = Math.max(0, ge - aligned);
+    if (len < 20) continue;
+    if (len > maxGap) maxGap = len;
+    // Account conservatively for 15m breathing gaps between back-to-back study blocks
+    const breathingAllowance = Math.floor(len / 90) * 15;
+    total += Math.max(20, len - breathingAllowance);
+  }
+  return { total, maxGap };
+}
+
 function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = state.pillars, settings = getSettings() } = {}) {
   const todayDate = addLocalDays(now, 0);
   const todayKey = toLocalDateKey(todayDate);
@@ -1864,19 +1986,16 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
   const scheduledEventsAndTests = activeTasks.filter((t) => isScheduledEventOrTest(t));
   const autoSlotTasks = activeTasks.filter((t) => !isScheduledEventOrTest(t));
 
-  // Optional pull-forward target date when user explicitly toggles "Pull Forward Tomorrow's Tasks"
-  const pullForwardTargetKey = state.pullForwardTomorrow
-    ? getPullForwardTargetKey(autoSlotTasks, now)
-    : null;
-
-  // Build ordered active task pool for slotting across Days 0..30
+  // Build ordered active task pool for multi-day slotting across Days 0..30
   const orderedActive = buildOrderedQueue(autoSlotTasks, now, { alternate: true });
-  const taskPool = orderedActive.map((t) => {
+  const taskPool = orderedActive.map((t, queueIndex) => {
     const dueDate = new Date(t.due_at);
     const exactDueKey = toLocalDateKey(dueDate);
     const isDefaultEndOfDay = dueDate.getHours() === 23 && dueDate.getMinutes() === 59;
     return {
       task: t,
+      queueIndex,
+      isEngr: isEngr131(t.course),
       dueKey: getBucketKey(t, now) === "0000-OVERDUE" ? todayKey : exactDueKey,
       exactDueKey,
       dueMin: isDefaultEndOfDay ? null : dueDate.getHours() * 60 + dueDate.getMinutes(),
@@ -1885,16 +2004,24 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     };
   });
 
-  const days = {};
+  // =========================================================================
+  // PHASE 1: Build fixed daily skeletons for Days -1..30 and compute EXACT
+  // comfortable evening/daytime free study capacity & ENGR 131 class windows
+  // =========================================================================
+  const dayDrafts = {};
+  const offsetByDateKey = new Map();
 
-  // Build Yesterday (-1) as light context + Days 0..30 (so upcoming tests/plans & weeks preview accurately)
   for (let offset = -1; offset <= 30; offset++) {
     const dayDate = addLocalDays(todayDate, offset);
     const dateKey = toLocalDateKey(dayDate);
+    offsetByDateKey.set(dateKey, offset);
+
     const wakeInfo = computeDynamicWakeInfo(dayDate, pillars, settings);
     const tomorrowWakeInfo = computeDynamicWakeInfo(addLocalDays(dayDate, 1), pillars, settings);
 
-    const tomorrowWakeTimelineMin = 1440 + tomorrowWakeInfo.wakeMin;
+    // Strictly anchor bedtime to tomorrow's wake-up (+1440m), never subtracting sleep twice
+    const safeTomorrowWakeMin = Math.max(240, Math.min(780, tomorrowWakeInfo.wakeMin));
+    const tomorrowWakeTimelineMin = 1440 + safeTomorrowWakeMin;
     const prefSleepMin = Math.round((Number(settings.preferred_sleep_hours) || 8.0) * 60);
     const minSleepMin = Math.round((Number(settings.min_sleep_hours) || 7.0) * 60);
     const eveningShowerMin = Math.max(0, Math.round(Number(settings.evening_shower_minutes) ?? 40));
@@ -1915,32 +2042,52 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     const blocks = [];
     const busyForFixed = []; // [start, end] occupied by classes/tests/personal plans/showers/meals/runs
     const busyForStudy = []; // includes breathing gaps after classes, tests, personal plans, & runs
+    const engrClassWindows = [];
+    let fixedLoadMin = 0;
 
-    // 1. Classes + Walk Buffers (exported separately for 3 weeks in buildPlannedEventsRows)
+    // 1. Classes + Walk Buffers (also capture ENGR 131 In-Class Work Windows)
     for (const pillar of wakeInfo.dayClasses) {
       const walkBuf = Number.isFinite(pillar.walk_buffer_minutes) ? pillar.walk_buffer_minutes : 15;
-      const classStart = parseHHMM(pillar.start_time);
-      const classEnd = parseHHMM(pillar.end_time);
+      const classStart = Math.max(0, Math.min(1435, parseHHMM(pillar.start_time)));
+      const rawEnd = parseHHMM(pillar.end_time);
+      const classEnd = Math.max(classStart + 5, Math.min(1440, rawEnd > classStart ? rawEnd : classStart + 50));
       const walkStart = Math.max(0, classStart - walkBuf);
 
       blocks.push({
         eventType: "class",
+        pillarId: pillar.id,
+        isEngrClass: isEngr131(pillar.name),
         title: pillar.name,
         startMin: walkStart,
         endMin: classEnd,
         classStartMin: classStart,
         walkMin: walkBuf,
         meta: `${walkBuf}m walk (${formatMinuteOfDay(walkStart)}) + Class ${formatMinuteOfDay(classStart)}–${formatMinuteOfDay(classEnd)}`,
-        badge: "Class"
+        badge: isEngr131(pillar.name) ? "Class · Work OK" : "Class"
       });
 
       busyForFixed.push([walkStart, classEnd]);
-      busyForStudy.push([walkStart, classEnd + 15]); // 15m anti-fatigue gap after class
+      busyForStudy.push([walkStart, classEnd + 15]); // 15m anti-fatigue gap after class for other courses
+      fixedLoadMin += classEnd - walkStart;
+
+      // ENGR 131 / ENGR 13100 in-class work window (clamped to now on Today)
+      if (isEngr131(pillar.name) && offset >= 0) {
+        const winStart = offset === 0 ? Math.max(classStart, nowRoundedUpMin) : classStart;
+        if (classEnd - winStart >= 10) {
+          engrClassWindows.push({
+            pillar,
+            classStart,
+            classEnd,
+            start: winStart,
+            end: classEnd
+          });
+        }
+      }
     }
 
     // 2. Mandatory 20m Post-Class Shower & Reset if first class <= 07:45
     if (wakeInfo.needsPostClassShower && wakeInfo.firstClass) {
-      const firstEnd = parseHHMM(wakeInfo.firstClass.end_time);
+      const firstEnd = Math.max(0, Math.min(1420, parseHHMM(wakeInfo.firstClass.end_time)));
       const showerEnd = firstEnd + 20;
       blocks.push({
         eventType: "shower",
@@ -1954,6 +2101,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       });
       busyForFixed.push([firstEnd, showerEnd]);
       busyForStudy.push([firstEnd, showerEnd + 10]);
+      fixedLoadMin += 20;
     }
 
     // 2B. Hard, Immovable Scheduled Tests / Exams & Personal Plans (scheduled BEFORE meals, runs, and study tasks)
@@ -1964,8 +2112,8 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     for (const planTask of dayFixedEvents) {
       const dueDate = new Date(planTask.due_at);
       const startMin = dueDate.getHours() * 60 + dueDate.getMinutes();
-      const dur = Math.max(5, Math.round(planTask.duration_minutes || 60));
-      const endMin = startMin + dur;
+      const dur = Math.max(5, Math.min(720, Math.round(planTask.duration_minutes || 60)));
+      const endMin = Math.min(hardBedMin, startMin + dur);
       const isTest = isTestItem(planTask);
 
       if (isTest) {
@@ -2010,6 +2158,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 
       busyForFixed.push([startMin, endMin]);
       busyForStudy.push([startMin, endMin + 10]);
+      fixedLoadMin += Math.max(0, endMin - startMin);
     }
 
     // 3. Meals (2 or 3 meals intersected with live Purdue Dining hours, skipping per-day disabled meals)
@@ -2019,8 +2168,10 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     for (let m = 1; m <= mealCount; m++) {
       if (disabledMealsSet.has(`${dateKey}|${m}`)) continue;
       const court = settings[`meal_${m}_court`] || (m === 1 ? "Wiley" : m === 2 ? "Ford" : "Earhart");
-      const winStart = parseHHMM(settings[`meal_${m}_window_start`]);
-      const winEnd = parseHHMM(settings[`meal_${m}_window_end`]);
+      const rawWinStart = parseHHMM(settings[`meal_${m}_window_start`]);
+      const rawWinEnd = parseHHMM(settings[`meal_${m}_window_end`]);
+      const winStart = Math.max(0, Math.min(1380, rawWinStart));
+      const winEnd = Math.min(1440, Math.max(winStart + 30, rawWinEnd));
 
       const slot = findMealSlot({
         mealIndex: m,
@@ -2029,7 +2180,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
         winEnd,
         dateKey,
         effectiveStart,
-        hardEnd: preferredStudyEndMin,
+        hardEnd: Math.min(preferredStudyEndMin, 1440),
         busyIntervals: busyForFixed,
         prevMealEatEnd
       });
@@ -2059,6 +2210,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 
         busyForFixed.push([slot.walkStart, slot.postEnd]);
         busyForStudy.push([slot.walkStart, slot.postEnd]); // includes 10m post-meal transition
+        fixedLoadMin += slot.postEnd - slot.walkStart;
       }
     }
 
@@ -2103,10 +2255,74 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 
         busyForFixed.push([runSlot.start, runSlot.end]);
         busyForStudy.push([runSlot.start, runSlot.end + 15]); // 15m breathing gap after cooldown
+        fixedLoadMin += 130;
       }
     }
 
-    // 5. Anti-Fatigue Study Task Slotting (Current-day-only on Today unless Pull Forward is toggled ON)
+    const baseGaps = offset >= 0 ? computeFreeGapsInRange(studyStartMin, preferredStudyEndMin, busyForStudy) : [];
+    const capEst = estimateUsableStudyMinutes(baseGaps);
+    const engrInClassCapMin = engrClassWindows.reduce(
+      (acc, w) => acc + Math.max(0, w.end - Math.ceil(w.start / 5) * 5),
+      0
+    );
+
+    dayDrafts[offset] = {
+      offset,
+      date: dayDate,
+      dateKey,
+      wakeInfo,
+      tomorrowWakeInfo,
+      tomorrowWakeTimelineMin,
+      eveningShowerMin,
+      preferredBedMin,
+      hardBedMin,
+      preferredStudyEndMin,
+      hardStudyEndMin,
+      effectiveStart,
+      studyStartMin,
+      blocks,
+      busyForFixed,
+      busyForStudy,
+      engrClassWindows,
+      comfortGeneralCapMin: capEst.total,
+      maxComfortGapMin: capEst.maxGap,
+      engrInClassCapMin,
+      fixedLoadMin,
+      hasRun
+    };
+  }
+
+  // =========================================================================
+  // PHASE 2: Sequential Multi-Day Slotting (Days 0..30)
+  //   0) ENGR 131 In-Class Work Windows
+  //   1) Tier 1 — Urgent (Overdue or Due on Day d) + Sleep Flex if truly needed
+  //   2) Tier 2 — Required Early-Start Spillback (14-day lookahead; eliminates false future overloads)
+  //   3) Tier 3 — Calm Even Weekly Pacing (spreads multi-day work due in 1..5 days)
+  //   4) Manual Pull Forward (Today only, when user opts to pull more tasks ahead)
+  // =========================================================================
+  const days = {};
+  const STUDY_GAP = 15; // Mandatory 15m anti-fatigue breathing room between consecutive general study blocks
+
+  for (let offset = -1; offset <= 30; offset++) {
+    const draft = dayDrafts[offset];
+    const {
+      date: dayDate,
+      dateKey,
+      wakeInfo,
+      tomorrowWakeInfo,
+      tomorrowWakeTimelineMin,
+      eveningShowerMin,
+      preferredBedMin,
+      hardBedMin,
+      preferredStudyEndMin,
+      hardStudyEndMin,
+      studyStartMin,
+      blocks,
+      busyForStudy,
+      engrClassWindows,
+      hasRun
+    } = draft;
+
     let sleepStatus = "optimal"; // "optimal" | "flexed" | "overload"
     let actualShowerStart = preferredStudyEndMin;
     let actualBedMin = preferredBedMin;
@@ -2114,49 +2330,164 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     let overflowMinutes = 0;
 
     if (offset >= 0) {
-      const STUDY_GAP = 15; // Mandatory 15m anti-fatigue breathing room between consecutive study blocks
+      const placedTodayByTask = new Map();
 
-      const slotItemsIntoRange = (rangeStart, rangeEnd, itemFilter) => {
+      // -----------------------------------------------------------------------
+      // Step 2A: ENGR 131 In-Class Work Windows (BEFORE general study slotting)
+      // -----------------------------------------------------------------------
+      for (const win of engrClassWindows) {
+        let cursor = Math.ceil(win.start / 5) * 5;
+        const winEnd = win.end;
+
+        while (cursor < winEnd) {
+          const avail = winEnd - cursor;
+          if (avail < 10) break;
+
+          const eligibleEngr = taskPool
+            .filter((item) => {
+              if (item.remaining <= 0 || !item.isEngr) return false;
+              if (item.task.all_at_once && item.remaining > avail) return false;
+              if (!item.task.all_at_once && avail < Math.min(15, item.remaining)) return false;
+              return true;
+            })
+            .sort((a, b) => {
+              if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
+              const aMin = a.dueMin ?? 1440;
+              const bMin = b.dueMin ?? 1440;
+              if (aMin !== bMin) return aMin - bMin;
+              return a.queueIndex - b.queueIndex;
+            });
+
+          if (eligibleEngr.length === 0) break;
+
+          const candidate = eligibleEngr[0];
+          const chunk = candidate.task.all_at_once
+            ? candidate.remaining
+            : Math.min(candidate.remaining, avail);
+
+          const blockStart = cursor;
+          const blockEnd = cursor + chunk;
+          candidate.remaining -= chunk;
+          candidate.partCount += 1;
+          placedTodayByTask.set(candidate.task.id, (placedTodayByTask.get(candidate.task.id) || 0) + chunk);
+
+          const isSplit = candidate.remaining > 0 || candidate.partCount > 1;
+          const afterDueTime =
+            candidate.exactDueKey === dateKey &&
+            candidate.dueMin !== null &&
+            blockEnd > candidate.dueMin;
+
+          blocks.push({
+            eventType: "study",
+            isInClass: true,
+            inClassPillarId: win.pillar.id,
+            inClassName: win.pillar.name,
+            taskId: candidate.task.id,
+            task: candidate.task,
+            isPersonal: false,
+            isStarred: Boolean(candidate.task.is_starred),
+            isPlannedEarly: candidate.exactDueKey > dateKey,
+            afterDueTime,
+            title: isSplit ? `${candidate.task.title} (Part ${candidate.partCount})` : candidate.task.title,
+            icsTitle: `ENGR 13100 (In Class): ${candidate.task.title}`,
+            location: "",
+            notes: `Planned during ${win.pillar.name} · Due ${formatDueLabel(candidate.task.due_at, now)} · ${formatDuration(chunk)} block`,
+            startMin: blockStart,
+            endMin: blockEnd,
+            durationMin: chunk,
+            meta: `${formatDuration(chunk)} · ${formatDueLabel(candidate.task.due_at, now)}`,
+            badge: "During ENGR 131"
+          });
+
+          // Small 5m transition if multiple ENGR 131 tasks fit back-to-back inside the same class
+          cursor = blockEnd + 5;
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // General Anti-Fatigue Slotting Helper (searches ALL free gaps up to rangeEnd,
+      // past 6:00 PM / 7:00 PM / 8:00 PM / 9:00 PM all the way until evening shower!)
+      // -----------------------------------------------------------------------
+      const slotItemsIntoRange = (
+        rangeStart,
+        rangeEnd,
+        itemFilter,
+        { maxTotalMinutes = Infinity, getTaskCap = null, sortFn = null } = {}
+      ) => {
         let lastPlacedEnd = rangeStart;
+        let slottedTotal = 0;
+        if (rangeEnd <= rangeStart || maxTotalMinutes <= 0) {
+          return { lastPlacedEnd, slottedTotal };
+        }
+
         const gaps = computeFreeGapsInRange(rangeStart, rangeEnd, busyForStudy);
 
         for (const [gapStart, gapEnd] of gaps) {
+          if (slottedTotal >= maxTotalMinutes) break;
           let cursor = Math.ceil(gapStart / 5) * 5;
 
-          while (cursor < gapEnd) {
+          while (cursor < gapEnd && slottedTotal < maxTotalMinutes) {
             const avail = gapEnd - cursor;
             if (avail < 15) break;
 
-            // Gather eligible tasks and prefer earlier specific-due-time tasks due on this day before 23:59 tasks
+            const remainingBudget = maxTotalMinutes === Infinity ? avail : maxTotalMinutes - slottedTotal;
+
             const eligible = taskPool.filter((item) => {
               if (item.remaining <= 0) return false;
               if (!itemFilter(item)) return false;
-              if (item.task.all_at_once && item.remaining > avail) return false;
-              if (!item.task.all_at_once && avail < Math.min(20, item.remaining)) return false;
-              return true;
+              const cap = getTaskCap ? getTaskCap(item) : item.remaining;
+              if (cap <= 0) return false;
+              if (item.task.all_at_once) {
+                return item.remaining <= avail && item.remaining <= cap;
+              }
+              const minViable = Math.min(20, item.remaining, cap);
+              return avail >= minViable;
             });
 
             if (eligible.length === 0) break;
 
-            let candidate = eligible[0];
-            const specificDueToday = eligible
-              .filter((item) => item.exactDueKey === dateKey && item.dueMin !== null)
-              .sort((a, b) => a.dueMin - b.dueMin);
-            if (specificDueToday.length > 0 && !isTaskOverdue(candidate.task, now)) {
-              candidate = specificDueToday[0];
+            if (sortFn) {
+              eligible.sort(sortFn);
             }
 
-            const chunk = candidate.task.all_at_once
-              ? candidate.remaining
-              : Math.min(candidate.remaining, avail);
+            let candidate = eligible[0];
+            // Prioritize earlier specific-due-time tasks due TODAY without ever cutting off other tasks
+            if (!sortFn) {
+              const specificDueToday = eligible
+                .filter((item) => item.exactDueKey === dateKey && item.dueMin !== null)
+                .sort((a, b) => a.dueMin - b.dueMin);
+              if (specificDueToday.length > 0 && !isTaskOverdue(candidate.task, now)) {
+                candidate = specificDueToday[0];
+              }
+            }
+
+            const cap = getTaskCap ? getTaskCap(candidate) : candidate.remaining;
+            let chunk;
+            if (candidate.task.all_at_once) {
+              chunk = candidate.remaining;
+            } else {
+              // Avoid stranding a tiny <20m deficit sliver when budget is nearly satisfied
+              const effectiveBudget =
+                maxTotalMinutes === Infinity
+                  ? avail
+                  : remainingBudget < 20
+                    ? Math.min(avail, Math.max(remainingBudget, Math.min(30, candidate.remaining)))
+                    : remainingBudget;
+              chunk = Math.min(candidate.remaining, avail, cap, effectiveBudget);
+            }
+
+            if (chunk < 5) break;
 
             const blockStart = cursor;
             const blockEnd = cursor + chunk;
             candidate.remaining -= chunk;
             candidate.partCount += 1;
+            slottedTotal += chunk;
+            placedTodayByTask.set(candidate.task.id, (placedTodayByTask.get(candidate.task.id) || 0) + chunk);
 
             const isSplit = candidate.remaining > 0 || candidate.partCount > 1;
             const isPersonal = candidate.task.course.toLowerCase() === "personal";
+            const isPlannedEarly = candidate.exactDueKey > dateKey;
             const afterDueTime =
               candidate.exactDueKey === dateKey &&
               candidate.dueMin !== null &&
@@ -2168,6 +2499,7 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
               task: candidate.task,
               isPersonal,
               isStarred: Boolean(candidate.task.is_starred),
+              isPlannedEarly,
               afterDueTime,
               title: isSplit ? `${candidate.task.title} (Part ${candidate.partCount})` : candidate.task.title,
               icsTitle: candidate.task.title,
@@ -2185,29 +2517,29 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
             cursor = blockEnd + STUDY_GAP;
           }
         }
-        return lastPlacedEnd;
+        return { lastPlacedEnd, slottedTotal };
       };
 
-      // Pass 1A: Slot tasks due on or before this day inside preferred 8h sleep window (starting from studyStartMin)
+      // -----------------------------------------------------------------------
+      // Step 2B — TIER 1: Urgent Tasks (Overdue or Due on Day d)
+      // -----------------------------------------------------------------------
       slotItemsIntoRange(studyStartMin, preferredStudyEndMin, (item) => item.dueKey <= dateKey);
 
-      // Pass 1B: On Today ONLY, if user explicitly toggled "Pull Forward Tomorrow's Tasks", fill open healthy slots with tomorrow's tasks
-      if (offset === 0 && state.pullForwardTomorrow && pullForwardTargetKey) {
-        slotItemsIntoRange(studyStartMin, preferredStudyEndMin, (item) => item.dueKey === pullForwardTargetKey);
-      }
-
-      // Check if any tasks due on/before this day STILL remain unscheduled
       const urgentRemaining = () => taskPool.filter((item) => item.remaining > 0 && item.dueKey <= dateKey);
 
       if (urgentRemaining().length > 0 && hardStudyEndMin > preferredStudyEndMin) {
-        // Pass 2: Flex sleep buffer between 8h preferred and 7h floor for urgent tasks due today
-        const flexStart = Math.max(studyStartMin, preferredStudyEndMin);
-        const flexLastEnd = slotItemsIntoRange(flexStart, hardStudyEndMin, (item) => item.dueKey <= dateKey);
+        // Pass 2 (Sleep Flex): search from studyStartMin up to hardStudyEndMin so any trailing unused
+        // evening minutes right before preferredStudyEndMin seamlessly merge with the flexed window!
+        const flexResult = slotItemsIntoRange(
+          studyStartMin,
+          hardStudyEndMin,
+          (item) => item.dueKey <= dateKey
+        );
 
         const stillRemaining = urgentRemaining();
         if (stillRemaining.length === 0) {
           sleepStatus = "flexed";
-          actualShowerStart = Math.min(hardStudyEndMin, Math.max(preferredStudyEndMin, flexLastEnd));
+          actualShowerStart = Math.min(hardStudyEndMin, Math.max(preferredStudyEndMin, flexResult.lastPlacedEnd));
           actualBedMin = actualShowerStart + eveningShowerMin;
         } else {
           sleepStatus = "overload";
@@ -2233,6 +2565,193 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
           overflowMinutes += rem.remaining;
         }
       }
+
+      // Helper to check if future ENGR 131 class windows up to horizonOffset absorb ENGR 131 demand
+      const getFutureEngrSurplusByHorizon = (horizonOffset) => {
+        const horizonKey = dayDrafts[horizonOffset].dateKey;
+        let engrDemand = 0;
+        for (const item of taskPool) {
+          if (item.remaining > 0 && item.isEngr && item.dueKey > dateKey && item.dueKey <= horizonKey) {
+            engrDemand += item.remaining;
+          }
+        }
+        let futureEngrCap = 0;
+        for (let k = offset + 1; k <= horizonOffset; k++) {
+          futureEngrCap += dayDrafts[k].engrInClassCapMin;
+        }
+        return { engrDemand, futureEngrCap, engrSpill: Math.max(0, engrDemand - futureEngrCap) };
+      };
+
+      // -----------------------------------------------------------------------
+      // Step 2C — TIER 2: Required Early-Start Spillback (Lookahead up to 14 days)
+      // Eliminates false future overloads using comfortable capacity ONLY (never invades sleep!)
+      // -----------------------------------------------------------------------
+      if (sleepStatus === "optimal" && offset < 30) {
+        const maxLookahead = Math.min(30, offset + 14);
+        let earlyStartDeficitMinutes = 0;
+        let criticalHorizonKey = dayDrafts[maxLookahead].dateKey;
+
+        for (let f = offset + 1; f <= maxLookahead; f++) {
+          const fKey = dayDrafts[f].dateKey;
+          let futureNonEngrWork = 0;
+          let futureEngrWork = 0;
+          for (const item of taskPool) {
+            if (item.remaining <= 0) continue;
+            if (item.dueKey > dateKey && item.dueKey <= fKey) {
+              if (item.isEngr) futureEngrWork += item.remaining;
+              else futureNonEngrWork += item.remaining;
+            }
+          }
+
+          let futureGeneralCap = 0;
+          let futureEngrCap = 0;
+          for (let k = offset + 1; k <= f; k++) {
+            futureGeneralCap += dayDrafts[k].comfortGeneralCapMin;
+            futureEngrCap += dayDrafts[k].engrInClassCapMin;
+          }
+
+          const engrSpillToGeneral = Math.max(0, futureEngrWork - futureEngrCap);
+          const totalGeneralDemand = futureNonEngrWork + engrSpillToGeneral;
+          const deficit = Math.max(0, totalGeneralDemand - futureGeneralCap);
+          if (deficit > earlyStartDeficitMinutes) {
+            earlyStartDeficitMinutes = deficit;
+            criticalHorizonKey = fKey;
+          }
+        }
+
+        if (earlyStartDeficitMinutes > 0) {
+          // Prefer non-ENGR tasks if future ENGR 131 class windows cover ENGR tasks; always order by due soonest
+          const horizonOffset = offsetByDateKey.get(criticalHorizonKey) ?? maxLookahead;
+          const { engrSpill } = getFutureEngrSurplusByHorizon(horizonOffset);
+
+          slotItemsIntoRange(
+            studyStartMin,
+            preferredStudyEndMin,
+            (item) => {
+              if (item.dueKey <= dateKey || item.dueKey > criticalHorizonKey) return false;
+              if (item.isEngr && engrSpill <= 0) return false;
+              return true;
+            },
+            {
+              maxTotalMinutes: earlyStartDeficitMinutes,
+              sortFn: (a, b) => {
+                if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
+                if (a.isEngr !== b.isEngr) return a.isEngr ? 1 : -1;
+                return a.queueIndex - b.queueIndex;
+              }
+            }
+          );
+        }
+
+        // Also check indivisible all_at_once tasks due within 14 days that won't fit any single gap on days (offset+1..due)
+        for (const item of taskPool) {
+          if (item.remaining <= 0 || !item.task.all_at_once || item.dueKey <= dateKey) continue;
+          const dueOff = offsetByDateKey.get(item.dueKey);
+          if (dueOff === undefined || dueOff <= offset || dueOff > maxLookahead) continue;
+          let maxFutureGap = 0;
+          for (let k = offset + 1; k <= dueOff; k++) {
+            maxFutureGap = Math.max(maxFutureGap, dayDrafts[k].maxComfortGapMin);
+          }
+          if (item.remaining > maxFutureGap) {
+            slotItemsIntoRange(
+              studyStartMin,
+              preferredStudyEndMin,
+              (cand) => cand.task.id === item.task.id,
+              { maxTotalMinutes: item.remaining }
+            );
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Step 2D — TIER 3: Calm Even Weekly Pacing (Spread work due in 1..5 days)
+      // Strictly inside preferredStudyEndMin — never invades sleep, leaves evening open once paced!
+      // -----------------------------------------------------------------------
+      if (sleepStatus === "optimal" && offset < 30) {
+        const maxPaceHorizon = Math.min(30, offset + 5);
+        const paceCandidates = taskPool
+          .filter((item) => {
+            if (item.remaining <= 0 || item.dueKey <= dateKey) return false;
+            const dueOff = offsetByDateKey.get(item.dueKey);
+            return dueOff !== undefined && dueOff >= offset + 1 && dueOff <= maxPaceHorizon;
+          })
+          .sort((a, b) => {
+            if (a.dueKey !== b.dueKey) return a.dueKey.localeCompare(b.dueKey);
+            return a.queueIndex - b.queueIndex;
+          });
+
+        for (const item of paceCandidates) {
+          const dueOff = offsetByDateKey.get(item.dueKey);
+          const daysLeft = dueOff - offset; // 1..5
+
+          // Don't pull an ENGR 131 task into evening study if upcoming ENGR 131 class windows already cover it
+          if (item.isEngr) {
+            const { engrSpill } = getFutureEngrSurplusByHorizon(dueOff);
+            if (engrSpill <= 0) continue;
+          }
+
+          const alreadyPlaced = placedTodayByTask.get(item.task.id) || 0;
+
+          if (!item.task.all_at_once && item.task.duration_minutes >= 60) {
+            const rawShare = Math.ceil(item.remaining / (daysLeft + 1));
+            const pacedShare = Math.max(30, Math.ceil(rawShare / 15) * 15);
+            const targetToday = Math.min(item.remaining, Math.max(0, pacedShare - alreadyPlaced));
+            if (targetToday >= 20) {
+              slotItemsIntoRange(
+                studyStartMin,
+                preferredStudyEndMin,
+                (cand) => cand.task.id === item.task.id,
+                {
+                  maxTotalMinutes: targetToday,
+                  getTaskCap: () => targetToday
+                }
+              );
+            }
+          } else if (item.task.all_at_once && alreadyPlaced === 0) {
+            const dueDraft = dayDrafts[dueOff];
+            let dueDayTaskDemand = 0;
+            for (const tItem of taskPool) {
+              if (tItem.remaining > 0 && tItem.dueKey === item.dueKey) {
+                dueDayTaskDemand += tItem.remaining;
+              }
+            }
+            const dueDayIsHeavy =
+              dueDayTaskDemand > dueDraft.comfortGeneralCapMin * 0.65 ||
+              dueDraft.wakeInfo.dayClasses.length >= 3 ||
+              dueDraft.fixedLoadMin >= 300;
+            const todayIsLighter =
+              draft.fixedLoadMin < dueDraft.fixedLoadMin ||
+              draft.comfortGeneralCapMin > dueDraft.comfortGeneralCapMin;
+
+            if (dueDayIsHeavy && todayIsLighter) {
+              slotItemsIntoRange(
+                studyStartMin,
+                preferredStudyEndMin,
+                (cand) => cand.task.id === item.task.id,
+                { maxTotalMinutes: item.remaining }
+              );
+            }
+          }
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Step 2E — Manual "Pull Forward More Tasks" Override (Today only)
+      // -----------------------------------------------------------------------
+      if (offset === 0 && sleepStatus === "optimal" && state.pullForwardTomorrow) {
+        const nextUnscheduledKeys = taskPool
+          .filter((item) => item.remaining > 0 && item.dueKey > dateKey)
+          .map((item) => item.dueKey)
+          .sort();
+        const manualPullKey = nextUnscheduledKeys[0] || null;
+        if (manualPullKey) {
+          slotItemsIntoRange(
+            studyStartMin,
+            preferredStudyEndMin,
+            (item) => item.dueKey === manualPullKey
+          );
+        }
+      }
     }
 
     // 6. Evening Shower & Wind-Down
@@ -2253,7 +2772,13 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
     const actualSleepMin = Math.max(0, tomorrowWakeTimelineMin - actualBedMin);
     const actualSleepHours = actualSleepMin / 60;
 
-    blocks.sort((a, b) => a.startMin - b.startMin);
+    // Sort chronologically; keep parent ENGR 131 class card right before any nested in-class task cards
+    blocks.sort((a, b) => {
+      if (a.startMin !== b.startMin) return a.startMin - b.startMin;
+      if (a.eventType === "class" && b.isInClass) return -1;
+      if (b.eventType === "class" && a.isInClass) return 1;
+      return a.endMin - b.endMin;
+    });
 
     days[offset] = {
       offset,
@@ -2263,6 +2788,8 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
       tomorrowWakeMin: tomorrowWakeInfo.wakeMin,
       preferredBedMin,
       hardBedMin,
+      preferredStudyEndMin,
+      hardStudyEndMin,
       actualBedMin,
       actualSleepMinutes: actualSleepMin,
       actualSleepHours,
@@ -2286,12 +2813,13 @@ function computeSevenDayPlan(now = new Date(), { tasks = state.tasks, pillars = 
 // ============================================================================
 // "LATER TODAY" DEFERRAL & LATE WARNING ENGINE (V1 PRESERVED)
 // ============================================================================
-function computeFreeMinutesBetween(startDate, endDate, pillars) {
+function computeFreeMinutesBetween(startDate, endDate, pillars, course = "") {
   if (endDate <= startDate) return 0;
 
   const totalSpanMinutes = (endDate.getTime() - startDate.getTime()) / 60000;
   if (totalSpanMinutes > 14 * 24 * 60) return totalSpanMinutes;
 
+  const taskIsEngr = isEngr131(course);
   let freeMinutes = 0;
   const cursorDay = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate());
   const endDay = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate());
@@ -2305,13 +2833,17 @@ function computeFreeMinutesBetween(startDate, endDate, pillars) {
 
     if (segEndMin > segStartMin) {
       let dayFree = segEndMin - segStartMin;
-      const dow = cursorDay.getDay();
 
       const blocks = [];
       for (const p of getActiveClassesForDate(cursorDay, pillars, getSettings())) {
         const buffer = Number.isFinite(p.walk_buffer_minutes) ? p.walk_buffer_minutes : 15;
-        const bStart = Math.max(segStartMin, parseHHMM(p.start_time) - buffer);
-        const bEnd = Math.min(segEndMin, parseHHMM(p.end_time));
+        const pStart = parseHHMM(p.start_time);
+        const pEnd = parseHHMM(p.end_time);
+        const walkStart = Math.max(0, pStart - buffer);
+        // For ENGR 131 tasks during ENGR 131 class, only the walk buffer [walkStart, pStart] is busy
+        const busyEnd = taskIsEngr && isEngr131(p.name) ? pStart : pEnd;
+        const bStart = Math.max(segStartMin, walkStart);
+        const bEnd = Math.min(segEndMin, busyEnd);
         if (bEnd > bStart) blocks.push([bStart, bEnd]);
       }
 
@@ -2332,7 +2864,7 @@ function computeFreeMinutesBetween(startDate, endDate, pillars) {
 }
 
 function computeLaterTodayPlan(task, now = new Date()) {
-  const activeTasks = state.tasks.filter((t) => t.status === "active" && !isFixedPersonalPlan(t));
+  const activeTasks = state.tasks.filter((t) => t.status === "active" && !isScheduledEventOrTest(t));
   const gap = getActiveGapContext(state.pillars, now, state.tasks);
   const bucketKey = getBucketKey(task, now);
   const bucketRaw = activeTasks.filter((t) => getBucketKey(t, now) === bucketKey);
@@ -2431,7 +2963,7 @@ function computeLaterTodayPlan(task, now = new Date()) {
   }
 
   const dueDate = new Date(task.due_at);
-  const freeMinutesBeforeDue = computeFreeMinutesBetween(now, dueDate, state.pillars);
+  const freeMinutesBeforeDue = computeFreeMinutesBetween(now, dueDate, state.pillars, task.course);
   const mayBeLate = now.getTime() > dueDate.getTime() || freeMinutesBeforeDue < requiredWorkMinutes;
 
   return {
@@ -2772,12 +3304,16 @@ function renderMain({ animateEnter = false } = {}) {
 
   if (focus.gap.isGap) {
     dom.contextPill.classList.add("is-gap");
-    dom.contextPillText.textContent =
-      focus.gap.kind === "personal" || focus.gap.kind === "test"
-        ? `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name}`
-        : `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name} walk-out`;
+    dom.contextPill.classList.toggle("is-in-class", focus.gap.kind === "engr_class");
+    if (focus.gap.kind === "engr_class") {
+      dom.contextPillText.textContent = `In ${focus.gap.pillar.name} · ${focus.gap.availableMinutes}m left for classwork`;
+    } else if (focus.gap.kind === "personal" || focus.gap.kind === "test") {
+      dom.contextPillText.textContent = `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name}`;
+    } else {
+      dom.contextPillText.textContent = `${focus.gap.availableMinutes}m free before ${focus.gap.pillar.name} walk-out`;
+    }
   } else {
-    dom.contextPill.classList.remove("is-gap");
+    dom.contextPill.classList.remove("is-gap", "is-in-class");
     dom.contextPillText.textContent = "Open Study Block";
   }
 
@@ -2790,9 +3326,9 @@ function renderMain({ animateEnter = false } = {}) {
           </svg>
         </div>
         <h2>You're off the clock for today — go chill</h2>
-        <p>Everything due today is done. Enjoy your open time guilt-free.</p>
+        <p>Everything planned for today is done. Enjoy your open time guilt-free.</p>
         <button id="btn-chill-pull-forward" type="button" class="state-link-btn">
-          Changed your mind? Pull forward tomorrow's tasks
+          Changed your mind? Pull forward more tasks
         </button>
       </article>
     `;
@@ -2814,13 +3350,13 @@ function renderMain({ animateEnter = false } = {}) {
           </svg>
         </div>
         <h2>All done for today!</h2>
-        <p>Today's tasks are finished. Rest up for tonight, or pull tomorrow's tasks into your open slots.</p>
+        <p>Today's planned tasks are finished. Rest up for tonight, or pull more upcoming work into your open slots.</p>
         <div class="state-actions-stack">
           <button id="btn-done-chill" type="button" class="btn btn-primary btn-full">
             I'm Done — Time to Chill
           </button>
           <button id="btn-pull-forward-tomorrow" type="button" class="btn btn-secondary btn-full">
-            Pull Forward Tomorrow's Tasks
+            Pull Forward More Tasks
           </button>
         </div>
       </article>
@@ -2906,6 +3442,8 @@ function renderMain({ animateEnter = false } = {}) {
       <div class="card-badges-row">
         <span class="due-label ${overdue ? "is-overdue-text" : ""}">${escapeHtml(dueText)}</span>
         ${overdue ? '<span class="badge badge-overdue">Overdue</span>' : ""}
+        ${focus.inEngrClass ? '<span class="badge badge-in-class">During ENGR 131</span>' : ""}
+        ${focus.earlyPlannedIds?.has(task.id) ? '<span class="badge badge-planned-today">Planned Today</span>' : ""}
         ${task.all_at_once ? '<span class="badge badge-all-at-once">All-at-once</span>' : ""}
         ${focus.sliceMinutes ? `<span class="badge badge-slice">Start first ${focus.sliceMinutes}m</span>` : ""}
       </div>
@@ -3023,11 +3561,13 @@ function renderDayPlan() {
 
   let prevBlock = null;
   for (const block of dayPlan.blocks) {
-    // Show subtle breathing gap label when two consecutive study blocks have a 15m breathing gap
+    // Show subtle breathing gap label when two consecutive general study blocks have a 15m breathing gap
     if (
       prevBlock &&
       prevBlock.eventType === "study" &&
+      !prevBlock.isInClass &&
       block.eventType === "study" &&
+      !block.isInClass &&
       block.startMin - prevBlock.endMin >= 10
     ) {
       const gapEl = document.createElement("div");
@@ -3049,15 +3589,17 @@ function renderDayPlan() {
       typeClass = block.isPersonal ? "plan-card-personal" : "plan-card-academic";
     }
 
-    card.className = `plan-card ${typeClass} ${block.isStarred ? "is-starred-plan" : ""} ${isPast ? "is-past" : ""}`;
+    card.className = `plan-card ${typeClass} ${block.isInClass ? "plan-card-in-class" : ""} ${block.isStarred ? "is-starred-plan" : ""} ${isPast ? "is-past" : ""}`.trim();
 
     let rightControlHtml = "";
     if (block.eventType === "run") {
       rightControlHtml = `<button type="button" class="plan-move-run-btn" data-move-run-offset="${block.dayOffset}">Move Run</button>`;
-    } else if (block.badge || block.afterDueTime) {
+    } else if (block.badge || block.afterDueTime || (block.isPlannedEarly && dayPlan.offset === 0 && !block.isInClass)) {
+      const tagClass = block.isInClass ? "plan-tag plan-tag-in-class" : "plan-tag";
       rightControlHtml = `<div class="plan-card-tags">
         ${block.afterDueTime ? '<span class="plan-tag plan-tag-late">After due time</span>' : ""}
-        ${block.badge ? `<span class="plan-tag">${escapeHtml(block.badge)}</span>` : ""}
+        ${block.isPlannedEarly && dayPlan.offset === 0 && !block.isInClass ? '<span class="plan-tag plan-tag-planned-today">Planned Today</span>' : ""}
+        ${block.badge ? `<span class="${tagClass}">${escapeHtml(block.badge)}</span>` : ""}
       </div>`;
     }
 
@@ -3363,6 +3905,7 @@ function createCarouselCardElement(task, cardIndex, focus, now) {
     <div class="card-badges-row">
       <span class="due-label ${overdue ? "is-overdue-text" : ""}">${escapeHtml(dueText)}</span>
       ${overdue ? '<span class="badge badge-overdue">Overdue</span>' : ""}
+      ${!isScheduled && focus.earlyPlannedIds?.has(task.id) ? '<span class="badge badge-planned-today">Planned Today</span>' : ""}
       ${isTest ? '<span class="badge badge-test">Test</span>' : ""}
       ${isPersonalEvent ? '<span class="badge badge-pinned">Pinned</span>' : ""}
       ${!isScheduled && task.all_at_once ? '<span class="badge badge-all-at-once">All-at-once</span>' : ""}

@@ -888,6 +888,24 @@ html[data-boot="app"] #auth-view {
   color: #FFFFFF;
 }
 
+.badge-planned-today {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid rgba(93, 113, 191, 0.24);
+}
+
+.badge-in-class {
+  background: #ECEEF9;
+  color: #3F529B;
+  border: 1px solid rgba(93, 113, 191, 0.34);
+}
+
+.context-pill.is-in-class {
+  background: #ECEEF9;
+  border-color: rgba(93, 113, 191, 0.36);
+  color: #3F529B;
+}
+
 .card-title {
   margin: 4px 0 8px;
   flex: 1;
@@ -1506,6 +1524,41 @@ html[data-boot="app"] #auth-view {
 .plan-card-academic .plan-tag {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* Nested / Indented Connector Styling for ENGR 131 In-Class Task Blocks */
+.plan-card-in-class {
+  position: relative;
+  margin-left: 18px;
+  margin-top: -4px;
+  padding: 12px 14px;
+  background: #F6F7FC;
+  border-color: rgba(93, 113, 191, 0.32);
+  border-left: 3px dashed var(--accent);
+}
+
+.plan-card-in-class::before {
+  content: "";
+  position: absolute;
+  left: -13px;
+  top: -10px;
+  width: 10px;
+  height: 28px;
+  border-left: 2px solid #D3CEC5;
+  border-bottom: 2px solid #D3CEC5;
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
+}
+
+.plan-tag-in-class {
+  background: var(--accent) !important;
+  color: #FFFFFF !important;
+}
+
+.plan-tag-planned-today {
+  background: rgba(93, 113, 191, 0.12) !important;
+  color: var(--accent) !important;
+  border: 1px solid rgba(93, 113, 191, 0.24);
 }
 
 /* 5. Personal Tasks (Sage Green Accent #4F7A65) */
